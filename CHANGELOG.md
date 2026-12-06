@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-06
+
+Dependency patch release: the `fastapi-m8` 4.6.2 / `auth-sdk-m8` 3.2.3
+cascade. No route, schema or contract change: `SERVICE_VERSION` moves to
+`2.2.3`, the contract stays `reparto-docente-m8@2.0.0`, range
+`>=2.0.0 <3.0.0`.
+
+### Security
+
+`pip-audit -r reparto_service/requirements_prod.lock` reported known
+vulnerabilities in four shipped packages. Moved narrowly with
+`pip-compile --upgrade-package` (Python 3.14), and the same pins in
+`constraints.txt` / `constraints-all.txt`:
+
+- **PyJWT `2.14.0` → `2.15.1`**: PYSEC-2026-4141, PYSEC-2026-4183.
+- **certifi `2026.7.22` → `2026.10.18`**: GHSA-6q48-6c7w-9gw2 (critical).
+- **dnspython `2.8.0` → `2.9.2`**: CVE-2026-114605, CVE-2026-128089.
+- **pyasn1 `0.6.4` → `0.6.5`**: CVE-2026-119194 … CVE-2026-119197.
+
+### Changed
+
+- **`fastapi-m8` floor `>=4.5.1` → `>=4.6.2`** in
+  `reparto_service/requirements_base.txt`. The lock moves with
+  `pip-compile --upgrade-package` to `fastapi-m8` 4.6.2 and `auth-sdk-m8`
+  3.2.3 (plus the security moves above); `constraints.txt` and
+  `constraints-all.txt` move the same two pins. The lock header no longer
+  records `--no-index`: it was resolved against PyPI.
+- **`dev_reparto_m8` pins `tepochtli/fa-auth-m8:2.2.5`** (was `2.2.3`;
+  published and read back 2026-12-06).
+- **Dependabot updates folded in** (each checked against the fleet):
+  - `python-slugify` floor `>=8.0.4` → `>=9.1.2` (#40). The lock moves
+    `9.1.1` → `9.1.2` with `pip-compile --upgrade-package`. The constraints
+    files had stayed at `8.0.4` behind the lock; they now pin `9.1.2` too.
+    `slugify()` is unchanged.
+  - `pydantic_settings` floor `>=2.15.0` (#41) and `Babel` build floor
+    `>=2.18.0` (#42); the lock and constraints already carry both.
+  - Dev floors: `coverage>=7.16.2` (#44) and `debugpy>=1.8.22` (#45), with
+    `constraints-all.txt` moved to match.
+  - CI actions, all SHA-pinned at the versions the fleet already uses:
+    `codecov/codecov-action` 7.1.1 (#39), `docker/build-push-action` 7.4.0
+    (#43), `docker/setup-qemu-action` 4.4.0 (#46),
+    `docker/setup-buildx-action` 4.4.1 (#47), `actions/upload-artifact`
+    7.0.2 (#49).
+  - Not taken: `python:3.15-slim` (#48). The five service images share one
+    `python:3.14-slim` digest, which moves for all of them together.
+
 ## [2.2.2] - 2026-09-22
 
 Dev-set drift repair — `B27-dev-set-drift-repair` of the workspace's
