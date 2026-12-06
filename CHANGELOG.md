@@ -32,8 +32,8 @@ vulnerabilities in four shipped packages. Moved narrowly with
   `reparto_service/requirements_base.txt`. The lock moves with
   `pip-compile --upgrade-package` to `fastapi-m8` 4.6.2 and `auth-sdk-m8`
   3.2.3 (plus the security moves above); `constraints.txt` and
-  `constraints-all.txt` move the same two pins. The lock header no longer records `--no-index`: it was
-  resolved against PyPI.
+  `constraints-all.txt` move the same two pins. The lock header no longer
+  records `--no-index`: it was resolved against PyPI.
 - **`dev_reparto_m8` pins `tepochtli/fa-auth-m8:2.2.5`** (was `2.2.3`;
   published and read back 2026-12-06).
 - **Dependabot updates folded in** (each checked against the fleet):
