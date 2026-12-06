@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-06
+
+Dependency patch release: the `auth-sdk-m8` 3.3.0 / `fastapi-m8` 4.7.0
+cascade. No route, schema or contract change: `SERVICE_VERSION` moves to
+`2.2.4`, the contract stays `reparto-docente-m8@2.0.0`, range
+`>=2.0.0 <3.0.0`.
+
+### Changed
+
+- **`fastapi-m8` floor `>=4.6.2` → `>=4.7.0`** in
+  `reparto_service/requirements_base.txt`; the lock, `constraints.txt` and
+  `constraints-all.txt` move narrowly with `pip-compile --upgrade-package`
+  (Python 3.14) to `fastapi-m8` 4.7.0 and `auth-sdk-m8` 3.3.0.
+- **Compose**: `dev_reparto_m8` pins `tepochtli/fa-auth-m8:2.3.0` (published
+  and read back 2026-12-06).
+- **Compose env templates**: every stack's `auth*.env*` template documents
+  the two-secret `PRIVATE_API_CONSUMERS` form beside the key (fa-auth-m8
+  2.3.0): an entry's `secret` may list the current and the next secret, so a
+  consumer's secret rotates with no `401`/`503` window.
+
 ## [2.2.3] - 2026-12-06
 
 Dependency patch release: the `fastapi-m8` 4.6.2 / `auth-sdk-m8` 3.2.3
