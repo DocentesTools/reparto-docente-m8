@@ -45,7 +45,7 @@ colorama==0.4.6
     #   build
     #   click
     #   pytest
-coverage[toml]==7.15.4
+coverage[toml]==7.16.2
     # via
     #   -r reparto_service/requirements_dev.txt
     #   pytest-cov
@@ -53,7 +53,7 @@ cryptography==50.0.0
     # via
     #   auth-sdk-m8
     #   google-auth
-debugpy==1.8.21
+debugpy==1.8.22
     # via -r reparto_service/requirements_dev.txt
 dnspython==2.9.2
     # via email-validator
@@ -167,7 +167,7 @@ python-dotenv==1.2.2
     # via pydantic-settings
 python-multipart==0.0.32
     # via -r reparto_service/requirements_base.txt
-python-slugify==8.0.4
+python-slugify==9.1.2
     # via -r reparto_service/requirements_base.txt
 pyyaml==6.0.3
     # via bandit

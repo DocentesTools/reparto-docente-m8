@@ -115,7 +115,7 @@ python-dotenv==1.2.2
     # via pydantic-settings
 python-multipart==0.0.32
     # via -r reparto_service/requirements_base.txt
-python-slugify==8.0.4
+python-slugify==9.1.2
     # via -r reparto_service/requirements_base.txt
 redis==8.1.0
     # via -r reparto_service/requirements_base.txt
