@@ -147,6 +147,15 @@ teachers' own views and the shared projection screen are all browser clients on
 other machines. Set `API_BIND_IP=0.0.0.0` in `.env`, drop the `Host()` pin, and
 add every client origin to `BACKEND_CORS_ORIGINS`.
 
+## Client IP and proxy trust
+
+Traefik holds the fixed address `172.16.0.2` on `m8_reparto_network`, and every
+other container gets one from `172.16.1.0/24`. `auth.env` sets
+`TRUSTED_PROXY_IPS=172.16.0.2/32`, so the auth service reads `X-Forwarded-For`
+only from Traefik and no sibling container can choose its own client IP for a
+fresh per-IP login budget. If you change the subnet, change the address in both
+places.
+
 ## Path map
 
 | Service               | Public prefix   | Internal (port 9000) |
