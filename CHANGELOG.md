@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.5] - 2026-12-07
+
+Compose-only patch release: the `fa-auth-m8` 2.4.0 cascade. No code, route,
+schema, dependency or contract change: `SERVICE_VERSION` moves to `2.2.5`, the
+contract stays `reparto-docente-m8@2.0.0`, range `>=2.0.0 <3.0.0`.
+
+### Changed
+
+- **Compose**: `dev_reparto_m8` pins `tepochtli/fa-auth-m8:2.4.0` (the
+  account-security release, published and read back 2026-12-07).
+
+### Security
+
+- **The stack trusts only its own proxy.** Traefik now has the fixed address
+  `172.16.0.2` on `m8_reparto_network`, every other container gets one from
+  `172.16.1.0/24` (`ip_range`), and `auth.env.example` sets
+  `TRUSTED_PROXY_IPS=172.16.0.2/32`. The auth service's default,
+  `172.16.0.0/12`, trusts every Docker bridge, so a sibling container could
+  forge `X-Forwarded-For` for a fresh per-IP login budget. An operator's real
+  `auth.env` needs the line too; the stack README explains it.
+
+### Fixed
+
+- **Env templates** (key names only): `auth.env.example` now carries every
+  setting the `fa-auth-m8` templates document, the added ones commented at
+  their documented value, including `LOGIN_IP_RATE_LIMIT_REQUESTS` and
+  `API_KEY_INTROSPECTION_ANTIABUSE_PER_MINUTE`. The local Google callback
+  example uses the auth service's `/user` prefix, which `fa-auth-m8` 2.4.0
+  requires (`GOOGLE_OAUTH_REDIRECT_URI` is mandatory with Google, https
+  outside `ENVIRONMENT=local`).
+
 ## [2.2.4] - 2026-12-06
 
 Dependency patch release: the `auth-sdk-m8` 3.3.0 / `fastapi-m8` 4.7.0
