@@ -59,10 +59,15 @@ http:
         - security-headers
         - internal-only
 
+    # Reparto-Service: public routes on HTTPS.
+    # SECURITY CONTRACT — paths below are NEVER routed from the public internet:
+    #   /reparto/metrics — Prometheus scrape endpoint, internal only
     reparto-public-router:
       entryPoints:
         - websecure
-      rule: "Host(`localhost`) && PathPrefix(`/reparto`)"
+      # The path exclusion is the SECURITY CONTRACT and MUST stay, even when
+      # the ``Host(`localhost`) && `` prefix is deleted to expose the LAN.
+      rule: "Host(`localhost`) && PathPrefix(`/reparto`) && !PathPrefix(`/reparto/metrics`)"
       service: reparto-service
       middlewares:
         - security-headers

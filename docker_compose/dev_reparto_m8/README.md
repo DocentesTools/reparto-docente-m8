@@ -163,6 +163,11 @@ places.
 | `auth_user_service`   | `/user`         | `/user`              |
 | `reparto_service`     | `/reparto`      | `/reparto`           |
 
+The public routers never forward `/user/metrics`, `/user/private` or
+`/reparto/metrics`: these stay on the internal entryPoint only, and the
+exclusions remain when you drop the `Host()` pin for LAN exposure. Prometheus
+scrapes each service directly on the Docker network, not through Traefik.
+
 The internal entryPoint is bound to `127.0.0.1` by default. Override
 `API_BIND_IP` to expose it on the LAN (e.g. `API_BIND_IP=0.0.0.0`).
 
