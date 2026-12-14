@@ -17,6 +17,15 @@ scrape_configs:
       - targets:
           - auth_user_service:8000
 
+  # Scraped directly on the Docker network, never through Traefik: the
+  # public router excludes /reparto/metrics. Needs METRICS_ENABLED=true in
+  # reparto.env.
+  - job_name: reparto_service
+    metrics_path: /reparto/metrics
+    static_configs:
+      - targets:
+          - reparto_service:8000
+
   - job_name: media_service
     metrics_path: /media/metrics
     static_configs:

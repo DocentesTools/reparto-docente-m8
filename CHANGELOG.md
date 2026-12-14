@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Compose**: the `dev_reparto_m8` public Traefik router no longer forwards
+  `/reparto/metrics` (red-team `R6`). Its rule now ends with
+  `&& !PathPrefix(`/reparto/metrics`)`, as `fa-ui-m8`'s
+  `dev_local_full_ui_m8` does. The internal router on the `api` entryPoint
+  still serves it. No code, route or contract change.
+- **Compose**: `dev_reparto_m8`'s Prometheus scrapes `reparto_service` at
+  `/reparto/metrics` on the Docker network (it had no reparto job). The
+  target is up when `METRICS_ENABLED=true` in `reparto.env`.
+
 ## [2.2.6] - 2026-12-08
 
 Dependency patch release: the `fa-auth-m8` 2.5.0 cascade (OAuth). No code,
