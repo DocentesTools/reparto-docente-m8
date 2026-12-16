@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.7] - 2026-12-16
+
+Dependency patch release: the `fa-auth-m8` 2.5.1 repin (red-team `R20`) and
+the `auth-sdk-m8` 3.4.1 cascade, with the unreleased `R6` compose fixes. No
+code, route, schema or contract change: `SERVICE_VERSION` moves to `2.2.7`,
+the contract stays `reparto-docente-m8@2.0.0`, range `>=2.0.0 <3.0.0`.
+
+### Changed
+
+- **Dependencies**: `fastapi-m8` floor `>=4.8.1`; the lock, `constraints.txt` and
+  `constraints-all.txt` move narrowly to `fastapi-m8` 4.8.1 and `auth-sdk-m8`
+  3.4.1 (both published and read back 2026-12-15), with hashes equal to
+  PyPI's. No code change.
+- **Compose**: `dev_reparto_m8` pins `tepochtli/fa-auth-m8:2.5.1` (the 72-byte
+  password limit, red-team `R20`; published and read back 2026-12-15).
+
 ### Security
 
+- **Settings errors**: through `auth-sdk-m8` 3.4.1, the service settings
+  inherit `hide_input_in_errors=True`, so a settings validation error never
+  prints a configured value.
 - **Compose**: the `dev_reparto_m8` public Traefik router no longer forwards
   `/reparto/metrics` (red-team `R6`). Its rule now ends with
   `&& !PathPrefix(`/reparto/metrics`)`, as `fa-ui-m8`'s
