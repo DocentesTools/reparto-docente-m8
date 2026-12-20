@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from decimal import Decimal
 from datetime import datetime, timezone
 
 from fastapi import status
@@ -169,19 +170,9 @@ class ProcessTeacherController(DomainController):
             session, process_id, process_teacher_id
         )
         DomainController.ensure_process_mutable(process)
-        new_target = quantize_hours(
-            process_teacher.base_weekly_hours + payload.extra_weekly_hours
+        ProcessTeacherController._ensure_target_covers_assigned(
+            session, process_teacher, payload.extra_weekly_hours
         )
-        assigned = AssignmentCalculationService.compute_participant_assigned_hours(
-            session, process_teacher
-        )
-        if new_target < assigned:
-            raise DomainHTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="process_teachers.cannot_reduce_extra_hours_below_hours_already_assigned",
-                message=f"Cannot reduce extra hours below the hours already assigned: new target {new_target} h < assigned {assigned} h.",
-                params={"new_target": new_target, "assigned": assigned},
-            )
         before = ProcessTeacher.model_validate(process_teacher.model_dump())
         process_teacher.extra_weekly_hours = payload.extra_weekly_hours
         process_teacher.extra_hours_reason = payload.reason
@@ -206,6 +197,37 @@ class ProcessTeacherController(DomainController):
             ProcessTeacherController.publish_feasibility_invalidated(
                 session, process_id
             )
+        ProcessTeacherController._publish_extra_hours(
+            session, process_id, process_teacher
+        )
+        return ProcessTeacherPublic.model_validate(process_teacher)
+
+    @staticmethod
+    def _ensure_target_covers_assigned(
+        session: Session,
+        process_teacher: ProcessTeacher,
+        extra_weekly_hours: Decimal,
+    ) -> None:
+        """Refuse extra hours whose target falls below the assigned hours (§3.8)."""
+        new_target = quantize_hours(
+            process_teacher.base_weekly_hours + extra_weekly_hours
+        )
+        assigned = AssignmentCalculationService.compute_participant_assigned_hours(
+            session, process_teacher
+        )
+        if new_target < assigned:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="process_teachers.cannot_reduce_extra_hours_below_hours_already_assigned",
+                message=f"Cannot reduce extra hours below the hours already assigned: new target {new_target} h < assigned {assigned} h.",
+                params={"new_target": new_target, "assigned": assigned},
+            )
+
+    @staticmethod
+    def _publish_extra_hours(
+        session: Session, process_id: uuid.UUID, process_teacher: ProcessTeacher
+    ) -> None:
+        """Publish a participant's new extra hours on the process stream."""
         # Participant-scoped: only this teacher (and the head) ever sees the
         # figures — another teacher's target is never published (plan §20.25).
         # ``reason`` is carried for the head's tier alone; the projection strips
@@ -227,7 +249,6 @@ class ProcessTeacherController(DomainController):
                 "reason": process_teacher.extra_hours_reason,
             },
         )
-        return ProcessTeacherPublic.model_validate(process_teacher)
 
     @staticmethod
     def delete_process_teacher(

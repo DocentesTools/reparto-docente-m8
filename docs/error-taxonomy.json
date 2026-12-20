@@ -26,7 +26,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/assignment_processes.py:copy_from_process"
+        "reparto_service/controllers/assignment_processes.py:_ensure_copyable"
       ]
     },
     {
@@ -62,7 +62,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/assignment_processes.py:copy_from_process"
+        "reparto_service/controllers/assignment_processes.py:_ensure_copyable"
       ]
     },
     {
@@ -71,7 +71,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/assignment_processes.py:copy_from_process"
+        "reparto_service/controllers/assignment_processes.py:_ensure_copyable"
       ]
     },
     {
@@ -219,7 +219,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/assignments.py:reassign_assignment"
+        "reparto_service/controllers/assignments.py:_reassignment_teacher"
       ]
     },
     {
@@ -230,7 +230,7 @@
       ],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/assignments.py:reassign_assignment"
+        "reparto_service/controllers/assignments.py:_repair_for_reassignment"
       ]
     },
     {
@@ -253,7 +253,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/assignments.py:_occupy_slot"
+        "reparto_service/controllers/assignments.py:_ensure_slot_selectable"
       ]
     },
     {
@@ -436,7 +436,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/department_hour_allocation_revisions.py:create_revision"
+        "reparto_service/controllers/department_hour_allocation_revisions.py:_commit_revision"
       ]
     },
     {
@@ -605,7 +605,7 @@
       ],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/group_subjects.py:bulk_apply"
+        "reparto_service/controllers/group_subjects.py:_ensure_preview_current"
       ]
     },
     {
@@ -616,7 +616,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/group_subjects.py:bulk_apply"
+        "reparto_service/controllers/group_subjects.py:_ensure_preview_current"
       ]
     },
     {
@@ -635,7 +635,7 @@
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
         "reparto_service/controllers/group_subjects.py:sync_preview",
-        "reparto_service/controllers/group_subjects.py:sync_apply"
+        "reparto_service/controllers/group_subjects.py:_lock_live_main_activity"
       ]
     },
     {
@@ -644,7 +644,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/group_subjects.py:retire_group_subject"
+        "reparto_service/controllers/group_subjects.py:_ensure_retirable"
       ]
     },
     {
@@ -665,7 +665,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/group_subjects.py:retire_group_subject"
+        "reparto_service/controllers/group_subjects.py:_ensure_retirable"
       ]
     },
     {
@@ -683,7 +683,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/group_subjects.py:retire_group_subject"
+        "reparto_service/controllers/group_subjects.py:_ensure_retirable"
       ]
     },
     {
@@ -692,7 +692,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/group_subjects.py:sync_apply"
+        "reparto_service/controllers/group_subjects.py:_ensure_sync_applicable"
       ]
     },
     {
@@ -713,7 +713,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/group_subjects.py:sync_apply"
+        "reparto_service/controllers/group_subjects.py:_ensure_sync_applicable"
       ]
     },
     {
@@ -745,7 +745,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_assignment_refs"
       ]
     },
     {
@@ -756,7 +756,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_assignment_refs"
       ]
     },
     {
@@ -767,7 +767,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_assignment_refs"
       ]
     },
     {
@@ -776,7 +776,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_backup_generation"
       ]
     },
     {
@@ -812,7 +812,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:restore_backup_to_draft"
+        "reparto_service/controllers/history.py:_ensure_restorable_target"
       ]
     },
     {
@@ -863,7 +863,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_requirement_generations"
       ]
     },
     {
@@ -874,7 +874,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_active_unique"
       ]
     },
     {
@@ -885,7 +885,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_supersession"
       ]
     },
     {
@@ -896,7 +896,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_requirement_generations"
       ]
     },
     {
@@ -907,7 +907,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/history.py:_validate_consistency"
+        "reparto_service/controllers/history.py:_validate_active_unique"
       ]
     },
     {
@@ -918,7 +918,7 @@
       ],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/hour_requirements.py:generate"
+        "reparto_service/controllers/hour_requirements.py:_refuse_generation_conflicts"
       ]
     },
     {
@@ -930,7 +930,7 @@
       ],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/hour_requirements.py:reconcile"
+        "reparto_service/controllers/hour_requirements.py:_reconcilable_generation"
       ]
     },
     {
@@ -973,7 +973,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/hour_requirements.py:reconcile"
+        "reparto_service/controllers/hour_requirements.py:_reconcilable_generation"
       ]
     },
     {
@@ -1089,7 +1089,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/process_teachers.py:update_extra_hours"
+        "reparto_service/controllers/process_teachers.py:_ensure_target_covers_assigned"
       ]
     },
     {
@@ -1364,7 +1364,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:retire_teaching_activity"
+        "reparto_service/controllers/teaching_activities.py:_lock_retirable"
       ]
     },
     {
@@ -1373,7 +1373,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:retire_teaching_activity"
+        "reparto_service/controllers/teaching_activities.py:_ensure_unlocked_without_slots"
       ]
     },
     {
@@ -1384,7 +1384,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:_validate_links"
+        "reparto_service/controllers/teaching_activities.py:_unique_link_ids"
       ]
     },
     {
@@ -1396,7 +1396,7 @@
       ],
       "status": "status.HTTP_404_NOT_FOUND",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:_validate_links"
+        "reparto_service/controllers/teaching_activities.py:_check_link_cell"
       ]
     },
     {
@@ -1407,7 +1407,7 @@
       ],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:_validate_links"
+        "reparto_service/controllers/teaching_activities.py:_check_link_cell"
       ]
     },
     {
@@ -1416,7 +1416,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:_validate_links"
+        "reparto_service/controllers/teaching_activities.py:_check_link_count"
       ]
     },
     {
@@ -1457,7 +1457,7 @@
       "param_names": [],
       "status": "status.HTTP_409_CONFLICT",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:retire_teaching_activity"
+        "reparto_service/controllers/teaching_activities.py:_lock_retirable"
       ]
     },
     {
@@ -1489,7 +1489,7 @@
       "param_names": [],
       "status": "status.HTTP_400_BAD_REQUEST",
       "locations": [
-        "reparto_service/controllers/teaching_activities.py:_validate_links"
+        "reparto_service/controllers/teaching_activities.py:_check_link_count"
       ]
     },
     {

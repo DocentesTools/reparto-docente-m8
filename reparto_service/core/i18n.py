@@ -50,6 +50,52 @@ def _header_size(value: str) -> int:
     return len(value.encode("utf-8", errors="replace"))
 
 
+def _parse_quality(parameter: str) -> float | None:
+    """Return the ``q=`` weight of one parameter, or None when it is invalid."""
+    name, separator, raw_quality = parameter.partition("=")
+    if separator != "=" or name.strip().lower() != "q":
+        return None
+    raw_quality = raw_quality.strip()
+    if not _QUALITY_PATTERN.fullmatch(raw_quality):
+        return None
+    return float(raw_quality)
+
+
+def _parse_preference(position: int, item: str) -> tuple[str, float, int] | None:
+    """Parse one ``Accept-Language`` item, or return None to skip it."""
+    parts = [part.strip() for part in item.split(";")]
+    language_range = parts[0] if parts else ""
+    if not _LANGUAGE_RANGE_PATTERN.fullmatch(language_range):
+        return None
+    if len(parts) > 2:
+        return None
+    quality = _parse_quality(parts[1]) if len(parts) == 2 else 1.0
+    if quality is None:
+        return None
+    return (language_range.lower(), quality, position)
+
+
+def _locale_candidate(
+    locale_position: int,
+    locale: str,
+    preferences: list[tuple[str, float, int]],
+    wildcard: list[tuple[str, float, int]],
+) -> tuple[float, int, int, str] | None:
+    """Rank *locale* by its best matching preference, or None if refused."""
+    explicit = [
+        item
+        for item in preferences
+        if item[0] != "*" and item[0].split("-")[0] == locale
+    ]
+    matches = explicit or wildcard
+    if not matches:
+        return None
+    best = min(matches, key=lambda item: (-item[1], item[2]))
+    if best[1] > 0:
+        return (-best[1], best[2], locale_position, locale)
+    return None
+
+
 def negotiate_locale(accept_language: str | None) -> str:
     """Select a supported locale from a bounded ``Accept-Language`` value."""
     if not accept_language or _header_size(accept_language) > MAX_ACCEPT_LANGUAGE_BYTES:
@@ -57,37 +103,16 @@ def negotiate_locale(accept_language: str | None) -> str:
 
     preferences: list[tuple[str, float, int]] = []
     for position, item in enumerate(accept_language.split(",")):
-        parts = [part.strip() for part in item.split(";")]
-        language_range = parts[0] if parts else ""
-        if not _LANGUAGE_RANGE_PATTERN.fullmatch(language_range):
-            continue
-        quality = 1.0
-        if len(parts) > 2:
-            continue
-        if len(parts) == 2:
-            name, separator, raw_quality = parts[1].partition("=")
-            if separator != "=" or name.strip().lower() != "q":
-                continue
-            raw_quality = raw_quality.strip()
-            if not _QUALITY_PATTERN.fullmatch(raw_quality):
-                continue
-            quality = float(raw_quality)
-        preferences.append((language_range.lower(), quality, position))
+        preference = _parse_preference(position, item)
+        if preference is not None:
+            preferences.append(preference)
 
     wildcard = [item for item in preferences if item[0] == "*"]
     candidates: list[tuple[float, int, int, str]] = []
     for locale_position, locale in enumerate(SUPPORTED_LOCALES):
-        explicit = [
-            item
-            for item in preferences
-            if item[0] != "*" and item[0].split("-")[0] == locale
-        ]
-        matches = explicit or wildcard
-        if not matches:
-            continue
-        best = min(matches, key=lambda item: (-item[1], item[2]))
-        if best[1] > 0:
-            candidates.append((-best[1], best[2], locale_position, locale))
+        candidate = _locale_candidate(locale_position, locale, preferences, wildcard)
+        if candidate is not None:
+            candidates.append(candidate)
 
     if not candidates:
         return DEFAULT_LOCALE

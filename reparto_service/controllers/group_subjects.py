@@ -27,6 +27,7 @@ from reparto_service.core.errors import DomainHTTPException
 from reparto_service.controllers.base import DomainController
 from reparto_service.controllers.teaching_activities import TeachingActivityController
 from reparto_service.controllers.teaching_plans import TeachingPlanController
+from reparto_service.db_models.assignment_processes import AssignmentProcess
 from reparto_service.db_models.classroom_stages import ClassroomStage
 from reparto_service.db_models.group_subjects import (
     GroupSubject,
@@ -248,6 +249,33 @@ class GroupSubjectController(DomainController):
         process = DomainController.ensure_process_mutable(
             DomainController.get_process_or_404(session, process_id)
         )
+        GroupSubjectController._ensure_retirable(session, process, group_subject)
+        before = GroupSubject.model_validate(group_subject.model_dump())
+        group_subject.active = False
+        session.add(group_subject)
+        GroupSubjectController._advance_plan_after_retirement(session, process_id)
+        GroupSubjectController.record_audit_event(
+            session,
+            process_id=process_id,
+            current_user=current_user,
+            event_type=AuditEventType.GROUP_SUBJECT_RETIRED,
+            entity_type="group_subject",
+            entity_id=group_subject.id,
+            before=before,
+            after=group_subject,
+        )
+        invalidated = FeasibilityWitnessService.invalidate(session, process_id)
+        session.commit()
+        session.refresh(group_subject)
+        if invalidated:
+            GroupSubjectController.publish_feasibility_invalidated(session, process_id)
+        return GroupSubjectPublic.model_validate(group_subject)
+
+    @staticmethod
+    def _ensure_retirable(
+        session: Session, process: AssignmentProcess, group_subject: GroupSubject
+    ) -> None:
+        """Refuse (409) retiring a cell outside a draft, twice, or with a live activity."""
         if process.status != AssignmentProcessStatus.DRAFT:
             raise DomainHTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -272,26 +300,6 @@ class GroupSubjectController(DomainController):
                 message="Retire the downstream teaching activity through its guarded retirement and regeneration/reconciliation flow first.",
                 params={},
             )
-        before = GroupSubject.model_validate(group_subject.model_dump())
-        group_subject.active = False
-        session.add(group_subject)
-        GroupSubjectController._advance_plan_after_retirement(session, process_id)
-        GroupSubjectController.record_audit_event(
-            session,
-            process_id=process_id,
-            current_user=current_user,
-            event_type=AuditEventType.GROUP_SUBJECT_RETIRED,
-            entity_type="group_subject",
-            entity_id=group_subject.id,
-            before=before,
-            after=group_subject,
-        )
-        invalidated = FeasibilityWitnessService.invalidate(session, process_id)
-        session.commit()
-        session.refresh(group_subject)
-        if invalidated:
-            GroupSubjectController.publish_feasibility_invalidated(session, process_id)
-        return GroupSubjectPublic.model_validate(group_subject)
 
     # ── Bulk preview / apply (plan §7.2, §8.4) ───────────────────────────────
 
@@ -328,6 +336,62 @@ class GroupSubjectController(DomainController):
         preview, create_specs, update_specs = GroupSubjectController._plan_bulk(
             session, process_id, request
         )
+        GroupSubjectController._ensure_preview_current(preview, request)
+        affected: list[GroupSubject] = []
+        rows_detail: list[dict[str, object]] = []
+        GroupSubjectController._bulk_create(
+            session, process_id, subject.id, create_specs, affected, rows_detail
+        )
+        GroupSubjectController._bulk_update(
+            session, process_id, update_specs, current_user, affected, rows_detail
+        )
+        GroupSubjectController.record_audit_event(
+            session,
+            process_id=process_id,
+            current_user=current_user,
+            event_type=AuditEventType.GROUP_SUBJECT_BULK_APPLIED,
+            entity_type="group_subject",
+            entity_id=subject.id,
+            before=None,
+            after=_BulkAuditPayload(
+                mode=request.mode.value,
+                subject_id=str(subject.id),
+                created=len(create_specs),
+                updated=len(update_specs),
+                rows=rows_detail,
+            ),
+        )
+        return GroupSubjectController._commit_bulk(
+            session, process_id, affected, len(create_specs), len(update_specs)
+        )
+
+    @staticmethod
+    def _commit_bulk(
+        session: Session,
+        process_id: uuid.UUID,
+        affected: list[GroupSubject],
+        created_count: int,
+        updated_count: int,
+    ) -> GroupSubjectBulkResult:
+        """Commit an applied bulk and describe the cells it touched."""
+        invalidated = FeasibilityWitnessService.invalidate(session, process_id)
+        session.commit()
+        for row in affected:
+            session.refresh(row)
+        if invalidated:
+            GroupSubjectController.publish_feasibility_invalidated(session, process_id)
+        return GroupSubjectBulkResult(
+            created_count=created_count,
+            updated_count=updated_count,
+            data=[GroupSubjectPublic.model_validate(row) for row in affected],
+            count=len(affected),
+        )
+
+    @staticmethod
+    def _ensure_preview_current(
+        preview: GroupSubjectBulkPreview, request: GroupSubjectBulkApplyRequest
+    ) -> None:
+        """Refuse an invalid bulk (400) or one whose selection changed (409)."""
         if preview.validation_errors:
             validation_messages = [error.message for error in preview.validation_errors]
             raise DomainHTTPException(
@@ -348,13 +412,22 @@ class GroupSubjectController(DomainController):
                     "request_expected_affected_count": request.expected_affected_count,
                 },
             )
-        affected: list[GroupSubject] = []
-        rows_detail: list[dict[str, object]] = []
+
+    @staticmethod
+    def _bulk_create(
+        session: Session,
+        process_id: uuid.UUID,
+        subject_id: uuid.UUID,
+        create_specs: list[tuple[uuid.UUID, _BulkCreateValues]],
+        affected: list[GroupSubject],
+        rows_detail: list[dict[str, object]],
+    ) -> None:
+        """Add the bulk's new cells, appending each to *affected* and *rows_detail*."""
         for group_id, values in create_specs:
             row = GroupSubject(
                 assignment_process_id=process_id,
                 teaching_group_id=group_id,
-                subject_id=subject.id,
+                subject_id=subject_id,
                 **values,
             )
             session.add(row)
@@ -366,6 +439,17 @@ class GroupSubjectController(DomainController):
                     "after": values,
                 }
             )
+
+    @staticmethod
+    def _bulk_update(
+        session: Session,
+        process_id: uuid.UUID,
+        update_specs: list[tuple[GroupSubject, dict[str, object]]],
+        current_user: UserModel,
+        affected: list[GroupSubject],
+        rows_detail: list[dict[str, object]],
+    ) -> None:
+        """Patch the bulk's existing cells, flagging their main activity out of sync."""
         for row, patch in update_specs:
             before = {field: getattr(row, field) for field in _BULK_VALUE_FIELDS}
             row.sqlmodel_update(patch)
@@ -389,34 +473,6 @@ class GroupSubjectController(DomainController):
                     "after": {**before, **patch},
                 }
             )
-        GroupSubjectController.record_audit_event(
-            session,
-            process_id=process_id,
-            current_user=current_user,
-            event_type=AuditEventType.GROUP_SUBJECT_BULK_APPLIED,
-            entity_type="group_subject",
-            entity_id=subject.id,
-            before=None,
-            after=_BulkAuditPayload(
-                mode=request.mode.value,
-                subject_id=str(subject.id),
-                created=len(create_specs),
-                updated=len(update_specs),
-                rows=rows_detail,
-            ),
-        )
-        invalidated = FeasibilityWitnessService.invalidate(session, process_id)
-        session.commit()
-        for row in affected:
-            session.refresh(row)
-        if invalidated:
-            GroupSubjectController.publish_feasibility_invalidated(session, process_id)
-        return GroupSubjectBulkResult(
-            created_count=len(create_specs),
-            updated_count=len(update_specs),
-            data=[GroupSubjectPublic.model_validate(row) for row in affected],
-            count=len(affected),
-        )
 
     # ── MAIN_GENERATED source sync (plan §20.10) ───────────────────────────
 
@@ -462,69 +518,26 @@ class GroupSubjectController(DomainController):
         subject = GroupSubjectController._get_subject_or_404(
             session, process_id, cell.subject_id
         )
-        activity = GroupSubjectSyncService.live_main_activity(
-            session, cell.id, lock=True
-        )
-        if activity is None:
-            raise DomainHTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="group_subjects.groupsubject_has_no_live_main_generated_activity_sync",
-                message="This GroupSubject has no live MAIN_GENERATED activity to sync.",
-                params={},
-            )
+        activity = GroupSubjectController._lock_live_main_activity(session, cell.id)
         plan = GroupSubjectController._plan_for_activity(
             session, process_id, activity, lock=True
         )
         preview = GroupSubjectSyncService.preview(
             session, plan, cell, subject, activity
         )
-        if preview.preview_fingerprint != request.expected_preview_fingerprint:
-            raise DomainHTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="group_subjects.sync_inputs_changed_since_preview_re_run_sync",
-                message="The sync inputs changed since preview; re-run sync-preview.",
-                params={},
-            )
-        if preview.retirement_required:
-            raise DomainHTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="group_subjects.source_groupsubject_is_inactive_use_explicit_guarded_activity",
-                message="The source GroupSubject is inactive; use the explicit guarded activity-retirement flow instead of sync-apply.",
-                params={},
-            )
+        GroupSubjectController._ensure_sync_applicable(preview, request)
 
         invalidated = False
         before = TeachingActivity.model_validate(activity.model_dump())
         was_noop = (
             preview.is_noop and activity.sync_state == TeachingActivitySyncState.IN_SYNC
         )
-        activity.group_weekly_hours_per_group = (
-            preview.source_values.group_weekly_hours_per_group
-        )
-        activity.teacher_weekly_hours_per_position = (
-            preview.source_values.teacher_weekly_hours_per_position
-        )
-        activity.required_teacher_count = preview.source_values.required_teacher_count
-        activity.sync_state = TeachingActivitySyncState.IN_SYNC
-        session.add(activity)
-        GroupSubjectSyncService.mark_requirements_for_reconciliation(
-            session, preview.assignment_impact.affected_requirement_ids
-        )
+        GroupSubjectController._apply_source_values(session, activity, preview)
 
         if not was_noop:
-            GroupSubjectController.record_audit_event(
-                session,
-                process_id=process_id,
-                current_user=current_user,
-                event_type=AuditEventType.TEACHING_ACTIVITY_SYNC_APPLIED,
-                entity_type="teaching_activity",
-                entity_id=activity.id,
-                before=before,
-                after=activity,
+            invalidated = GroupSubjectController._record_sync(
+                session, process_id, current_user, activity, before
             )
-            invalidated = FeasibilityWitnessService.invalidate(session, process_id)
-
-        if not was_noop:
             session.flush()
             GroupSubjectController._advance_plan_after_sync(
                 session, plan, preview.assignment_impact
@@ -541,6 +554,82 @@ class GroupSubjectController(DomainController):
             teaching_plan_status=plan.status,
             was_noop=was_noop,
         )
+
+    @staticmethod
+    def _lock_live_main_activity(
+        session: Session, cell_id: uuid.UUID
+    ) -> TeachingActivity:
+        """Lock the cell's live MAIN_GENERATED activity, or refuse (409)."""
+        activity = GroupSubjectSyncService.live_main_activity(
+            session, cell_id, lock=True
+        )
+        if activity is None:
+            raise DomainHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="group_subjects.groupsubject_has_no_live_main_generated_activity_sync",
+                message="This GroupSubject has no live MAIN_GENERATED activity to sync.",
+                params={},
+            )
+        return activity
+
+    @staticmethod
+    def _ensure_sync_applicable(
+        preview: MainActivitySyncPreview, request: MainActivitySyncApplyRequest
+    ) -> None:
+        """Refuse (409) a stale preview or a source cell that must retire instead."""
+        if preview.preview_fingerprint != request.expected_preview_fingerprint:
+            raise DomainHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="group_subjects.sync_inputs_changed_since_preview_re_run_sync",
+                message="The sync inputs changed since preview; re-run sync-preview.",
+                params={},
+            )
+        if preview.retirement_required:
+            raise DomainHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="group_subjects.source_groupsubject_is_inactive_use_explicit_guarded_activity",
+                message="The source GroupSubject is inactive; use the explicit guarded activity-retirement flow instead of sync-apply.",
+                params={},
+            )
+
+    @staticmethod
+    def _apply_source_values(
+        session: Session, activity: TeachingActivity, preview: MainActivitySyncPreview
+    ) -> None:
+        """Copy the source cell's values onto the activity and mark it in sync."""
+        activity.group_weekly_hours_per_group = (
+            preview.source_values.group_weekly_hours_per_group
+        )
+        activity.teacher_weekly_hours_per_position = (
+            preview.source_values.teacher_weekly_hours_per_position
+        )
+        activity.required_teacher_count = preview.source_values.required_teacher_count
+        activity.sync_state = TeachingActivitySyncState.IN_SYNC
+        session.add(activity)
+        GroupSubjectSyncService.mark_requirements_for_reconciliation(
+            session, preview.assignment_impact.affected_requirement_ids
+        )
+
+    @staticmethod
+    def _record_sync(
+        session: Session,
+        process_id: uuid.UUID,
+        current_user: UserModel,
+        activity: TeachingActivity,
+        before: TeachingActivity,
+    ) -> bool:
+        """Audit an applied sync; return whether feasibility was invalidated."""
+        GroupSubjectController.record_audit_event(
+            session,
+            process_id=process_id,
+            current_user=current_user,
+            event_type=AuditEventType.TEACHING_ACTIVITY_SYNC_APPLIED,
+            entity_type="teaching_activity",
+            entity_id=activity.id,
+            before=before,
+            after=activity,
+        )
+        return FeasibilityWitnessService.invalidate(session, process_id)
 
     # ── Internal helpers ─────────────────────────────────────────────────────
 

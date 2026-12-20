@@ -33,6 +33,7 @@ it and is available only through the administrator evaluation operation
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -76,6 +77,7 @@ from reparto_service.services.lifecycle_gates import PlanReadinessGate
 from reparto_service.services.selection_guards import (
     FastGuardFinding,
     WitnessRepairCode,
+    WitnessRepairResult,
     build_remaining_assignment_state,
     compute_fast_feasibility_checks,
 )
@@ -342,6 +344,54 @@ class AssignmentController(DomainController):
     ) -> AssignmentPublic:
         """Atomically move one live slot through the normal guarded insert path."""
 
+        assignment = AssignmentController._open_reassignment(
+            session, process_id, assignment_id
+        )
+        requirement = AssignmentController._get_requirement_or_404(
+            session, process_id, assignment.hour_requirement_id
+        )
+        replacement = AssignmentController._reassignment_teacher(
+            session, process_id, assignment, action
+        )
+        AssignmentController._validate_reassignment(
+            session, assignment, requirement, replacement
+        )
+        repaired = AssignmentController._repair_for_reassignment(
+            session, process_id, assignment, requirement, replacement
+        )
+        before = Assignment.model_validate(assignment.model_dump())
+        AssignmentController._release_assignment(session, assignment)
+        replacement_assignment = AssignmentController._occupy_slot(
+            session,
+            process_id=process_id,
+            requirement=requirement,
+            process_teacher=replacement,
+            source=AssignmentSource.DEPARTMENT_HEAD,
+            chosen_by_user_id=uuid.UUID(str(current_user.id)),
+            confirmed_by_user_id=None,
+            notes=action.notes,
+            prevalidated_repair=None if repaired is None else repaired.witness,
+            feasibility_prevalidated=True,
+        )
+        AssignmentController._audit_reassigned(
+            session, process_id, current_user, before, replacement_assignment, action
+        )
+        AssignmentController._requeue_completed_turns(
+            session,
+            process_id=process_id,
+            process_teacher_id=assignment.process_teacher_id,
+            current_user=current_user,
+            reason=action.reason,
+        )
+        session.commit()
+        session.refresh(replacement_assignment)
+        return AssignmentPublic.model_validate(replacement_assignment)
+
+    @staticmethod
+    def _open_reassignment(
+        session: Session, process_id: uuid.UUID, assignment_id: uuid.UUID
+    ) -> Assignment:
+        """Return the active assignment to reassign, once assignments are open."""
         AssignmentController._ensure_open(session, process_id)
         PlanReadinessGate.ensure_assignments_unblocked(
             session, process_id, operation="reassign an assignment"
@@ -350,9 +400,16 @@ class AssignmentController(DomainController):
             session, process_id, assignment_id
         )
         AssignmentController._ensure_active_for_action(assignment)
-        requirement = AssignmentController._get_requirement_or_404(
-            session, process_id, assignment.hour_requirement_id
-        )
+        return assignment
+
+    @staticmethod
+    def _reassignment_teacher(
+        session: Session,
+        process_id: uuid.UUID,
+        assignment: Assignment,
+        action: AssignmentReassign,
+    ) -> ProcessTeacher:
+        """Return the replacement teacher, refusing the current one (400)."""
         replacement = AssignmentController._get_process_teacher_or_404(
             session, process_id, action.process_teacher_id
         )
@@ -363,6 +420,16 @@ class AssignmentController(DomainController):
                 message="Reassignment requires a different process teacher.",
                 params={},
             )
+        return replacement
+
+    @staticmethod
+    def _validate_reassignment(
+        session: Session,
+        assignment: Assignment,
+        requirement: HourRequirement,
+        replacement: ProcessTeacher,
+    ) -> None:
+        """Lock the reassignment's rows and run the guarded insert checks."""
         AssignmentController._lock_reassignment_state(
             session, assignment, requirement, replacement
         )
@@ -372,6 +439,16 @@ class AssignmentController(DomainController):
             session, requirement.teaching_activity_id, replacement.id
         )
         AssignmentController._ensure_fits_target(session, replacement, requirement)
+
+    @staticmethod
+    def _repair_for_reassignment(
+        session: Session,
+        process_id: uuid.UUID,
+        assignment: Assignment,
+        requirement: HourRequirement,
+        replacement: ProcessTeacher,
+    ) -> WitnessRepairResult | None:
+        """Repair the witness around the move; refuse one that strands it (409)."""
         repaired = FeasibilityWitnessService.repair_for_reassignment(
             session,
             process_id=process_id,
@@ -388,20 +465,18 @@ class AssignmentController(DomainController):
                 message=f"Reassignment would strand the remaining assignment state ({repaired.code.value}); administrative feasibility evaluation is required.",
                 params={"repaired_code": repaired.code.value},
             )
-        before = Assignment.model_validate(assignment.model_dump())
-        AssignmentController._release_assignment(session, assignment)
-        replacement_assignment = AssignmentController._occupy_slot(
-            session,
-            process_id=process_id,
-            requirement=requirement,
-            process_teacher=replacement,
-            source=AssignmentSource.DEPARTMENT_HEAD,
-            chosen_by_user_id=uuid.UUID(str(current_user.id)),
-            confirmed_by_user_id=None,
-            notes=action.notes,
-            prevalidated_repair=None if repaired is None else repaired.witness,
-            feasibility_prevalidated=True,
-        )
+        return repaired
+
+    @staticmethod
+    def _audit_reassigned(
+        session: Session,
+        process_id: uuid.UUID,
+        current_user: UserModel,
+        before: Assignment,
+        replacement_assignment: Assignment,
+        action: AssignmentReassign,
+    ) -> None:
+        """Record the reassignment's audit event on the replacement row."""
         AssignmentController.record_audit_event(
             session,
             process_id=process_id,
@@ -413,16 +488,31 @@ class AssignmentController(DomainController):
             after=replacement_assignment,
             reason=action.reason,
         )
-        AssignmentController._requeue_completed_turns(
-            session,
-            process_id=process_id,
-            process_teacher_id=assignment.process_teacher_id,
-            current_user=current_user,
-            reason=action.reason,
+
+    @staticmethod
+    def _ensure_slot_selectable(
+        session: Session, requirement: HourRequirement, process_teacher: ProcessTeacher
+    ) -> None:
+        """Lock the selection state, then run the indivisible-slot guards on it."""
+        AssignmentController._lock_selection_state(
+            session, requirement=requirement, process_teacher=process_teacher
         )
-        session.commit()
-        session.refresh(replacement_assignment)
-        return AssignmentPublic.model_validate(replacement_assignment)
+        if requirement.status != HourRequirementStatus.AVAILABLE:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="assignments.requirement_is_not_available_assignment_status",
+                message=f"Requirement {requirement.id} is not available for assignment (status {requirement.status.value}).",
+                params={
+                    "requirement_id": requirement.id,
+                    "requirement_status": requirement.status.value,
+                },
+            )
+        AssignmentController._ensure_slot_unassigned(session, requirement.id)
+        AssignmentController._ensure_eligible_process_teacher(process_teacher)
+        AssignmentController._ensure_distinct_teacher(
+            session, requirement.teaching_activity_id, process_teacher.id
+        )
+        AssignmentController._ensure_fits_target(session, process_teacher, requirement)
 
     # ── Shared complete-slot routine ──────────────────────────────────────────
 
@@ -454,25 +544,9 @@ class AssignmentController(DomainController):
         the same activity therefore serialize here and one gets a clean domain
         error instead of racing to the DB partial-unique barrier.
         """
-        AssignmentController._lock_selection_state(
-            session, requirement=requirement, process_teacher=process_teacher
+        AssignmentController._ensure_slot_selectable(
+            session, requirement, process_teacher
         )
-        if requirement.status != HourRequirementStatus.AVAILABLE:
-            raise DomainHTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="assignments.requirement_is_not_available_assignment_status",
-                message=f"Requirement {requirement.id} is not available for assignment (status {requirement.status.value}).",
-                params={
-                    "requirement_id": requirement.id,
-                    "requirement_status": requirement.status.value,
-                },
-            )
-        AssignmentController._ensure_slot_unassigned(session, requirement.id)
-        AssignmentController._ensure_eligible_process_teacher(process_teacher)
-        AssignmentController._ensure_distinct_teacher(
-            session, requirement.teaching_activity_id, process_teacher.id
-        )
-        AssignmentController._ensure_fits_target(session, process_teacher, requirement)
         repaired_witness = (
             prevalidated_repair
             if feasibility_prevalidated
@@ -577,17 +651,11 @@ class AssignmentController(DomainController):
             )
 
     @staticmethod
-    def _requeue_completed_turns(
-        session: Session,
-        *,
-        process_id: uuid.UUID,
-        process_teacher_id: uuid.UUID,
-        current_user: UserModel,
-        reason: str,
-    ) -> None:
-        """Re-enter completed live-meeting turns and recompute current turns."""
-
-        meetings = session.exec(
+    def _live_meetings(
+        session: Session, process_id: uuid.UUID
+    ) -> Sequence[MeetingSession]:
+        """Return the process's open, selecting or reopened meetings, by id."""
+        return session.exec(
             select(MeetingSession)
             .where(MeetingSession.assignment_process_id == process_id)
             .where(
@@ -601,6 +669,19 @@ class AssignmentController(DomainController):
             )
             .order_by(col(MeetingSession.id))
         ).all()
+
+    @staticmethod
+    def _requeue_completed_turns(
+        session: Session,
+        *,
+        process_id: uuid.UUID,
+        process_teacher_id: uuid.UUID,
+        current_user: UserModel,
+        reason: str,
+    ) -> None:
+        """Re-enter completed live-meeting turns and recompute current turns."""
+
+        meetings = AssignmentController._live_meetings(session, process_id)
         now = datetime.now(tz=timezone.utc)
         for meeting in meetings:
             turn = session.exec(

@@ -143,6 +143,59 @@ class _GenerationPlan:
     def is_noop(self) -> bool:
         return not (self.to_create or self.to_retire or self.conflicts)
 
+    def create(
+        self, plan_id: uuid.UUID, slot: tuple[uuid.UUID, int], hours: Decimal
+    ) -> None:
+        """Plan a fresh slot for a logical position, with its prospective id."""
+        self.to_create.append(
+            (
+                prospective_requirement_id(
+                    plan_id, self.next_generation_number, slot[0], slot[1]
+                ),
+                slot[0],
+                slot[1],
+                hours,
+            )
+        )
+
+    def add_target(
+        self,
+        plan_id: uuid.UUID,
+        slot: tuple[uuid.UUID, int],
+        hours: Decimal,
+        requirement: HourRequirement | None,
+        assignments: dict[uuid.UUID, Assignment],
+    ) -> None:
+        """Classify one target position against its live slot, if any."""
+        if requirement is None:
+            self.create(plan_id, slot, hours)
+        elif _hours_equal(requirement.required_teacher_hours, hours):
+            self.to_preserve.append(requirement)
+        elif requirement.id in assignments:
+            # Value change on an assigned slot: a conflict — never rewritten
+            # in place; reconciliation retires it and creates a replacement.
+            self.conflicts.append(
+                _Conflict(requirement, assignments[requirement.id], hours)
+            )
+        else:
+            # Value change on an unassigned slot: retire the old row and
+            # generate a fresh one for the same logical position (plan §20.8).
+            self.to_retire.append(requirement)
+            self.create(plan_id, slot, hours)
+
+    def add_removed(
+        self, requirement: HourRequirement, assignments: dict[uuid.UUID, Assignment]
+    ) -> None:
+        """Classify a live slot whose position no longer exists."""
+        if requirement.id in assignments:
+            # Removed position that is still assigned: a conflict (no target
+            # slot, so reconciliation retires it without a replacement).
+            self.conflicts.append(
+                _Conflict(requirement, assignments[requirement.id], None)
+            )
+        else:
+            self.to_retire.append(requirement)
+
 
 class HourRequirementController(DomainController):
     """Read and generate the requirement slots of one process (plan §5.9, §7.5)."""
@@ -216,53 +269,18 @@ class HourRequirementController(DomainController):
         plan = HourRequirementController._require_generatable_plan(session, process_id)
         generation = HourRequirementController._plan_generation(session, plan)
 
-        if generation.conflicts:
-            raise DomainHTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="hour_requirements.assigned_requirement_slot_s_would_change_resolve_them",
-                message=f"{len(generation.conflicts)} assigned requirement slot(s) would change; resolve them through reconciliation before regenerating (plan §7.5, §9).",
-                params={"generation_conflicts_count": len(generation.conflicts)},
-            )
+        HourRequirementController._refuse_generation_conflicts(generation)
 
         FeasibilityWitnessService.require_intended_feasible(
             session, process_id, operation="generate definitive requirements"
         )
         number = generation.next_generation_number
-        for requirement in generation.to_preserve:
-            requirement.last_validated_generation = number
-            session.add(requirement)
-        for requirement in generation.to_retire:
-            requirement.retired_generation = number
-            requirement.status = HourRequirementStatus.STALE
-            session.add(requirement)
-        # Flush retirements before the inserts so a re-created position does not
-        # collide with the old row on the active-slot partial-unique index
-        # (retired rows are excluded by ``retired_generation IS NULL``).
-        if generation.to_retire:
-            session.flush()
-
-        created: list[HourRequirement] = [
-            HourRequirementController._insert_slot(
-                session,
-                process_id,
-                requirement_id,
-                activity_id,
-                position_index,
-                hours,
-                number,
-            )
-            for requirement_id, activity_id, position_index, hours in generation.to_create
-        ]
-
-        plan.current_generation_number = number
-        plan.requirements_generated_at = datetime.now(tz=timezone.utc)
-        TeachingPlanController.apply_status_transition(
-            plan, TeachingPlanStatus.REQUIREMENTS_GENERATED
+        created = HourRequirementController._apply_generation(
+            session, process_id, generation
         )
-        session.add(plan)
-        session.flush()
-        PlanReadinessGate.ensure_current_feasible(
-            session, process_id, operation="activate generated requirements"
+
+        HourRequirementController._advance_plan(
+            session, process_id, plan, number, "activate generated requirements"
         )
         HourRequirementController.record_audit_event(
             session,
@@ -279,6 +297,85 @@ class HourRequirementController(DomainController):
         for requirement in created:
             session.refresh(requirement)
         live = HourRequirementController._live_requirements(session, process_id)
+        HourRequirementController._publish_generated(
+            session, process_id, plan, generation, created, live
+        )
+        return RequirementGenerationResult(
+            generation_number=number,
+            created=[HourRequirementPublic.model_validate(r) for r in created],
+            created_count=len(created),
+            preserved_count=len(generation.to_preserve),
+            retired_count=len(generation.to_retire),
+            data=[HourRequirementPublic.model_validate(r) for r in live],
+            count=len(live),
+        )
+
+    @staticmethod
+    def _refuse_generation_conflicts(generation: _GenerationPlan) -> None:
+        """Refuse (409) a generation that would change an assigned slot."""
+        if generation.conflicts:
+            raise DomainHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="hour_requirements.assigned_requirement_slot_s_would_change_resolve_them",
+                message=f"{len(generation.conflicts)} assigned requirement slot(s) would change; resolve them through reconciliation before regenerating (plan §7.5, §9).",
+                params={"generation_conflicts_count": len(generation.conflicts)},
+            )
+
+    @staticmethod
+    def _apply_generation(
+        session: Session, process_id: uuid.UUID, generation: _GenerationPlan
+    ) -> list[HourRequirement]:
+        """Preserve, retire and create the generation's slots; return the new ones."""
+        HourRequirementController._preserve_and_retire(session, generation)
+        # Flush retirements before the inserts so a re-created position does not
+        # collide with the old row on the active-slot partial-unique index
+        # (retired rows are excluded by ``retired_generation IS NULL``).
+        if generation.to_retire:
+            session.flush()
+        return HourRequirementController._create_slots(session, process_id, generation)
+
+    @staticmethod
+    def _preserve_and_retire(session: Session, generation: _GenerationPlan) -> None:
+        """Revalidate the preserved slots and retire the removed unassigned ones."""
+        number = generation.next_generation_number
+        for requirement in generation.to_preserve:
+            requirement.last_validated_generation = number
+            session.add(requirement)
+        for requirement in generation.to_retire:
+            requirement.retired_generation = number
+            requirement.status = HourRequirementStatus.STALE
+            session.add(requirement)
+
+    @staticmethod
+    def _create_slots(
+        session: Session, process_id: uuid.UUID, generation: _GenerationPlan
+    ) -> list[HourRequirement]:
+        """Insert the generation's new slots, in plan order."""
+        number = generation.next_generation_number
+        return [
+            HourRequirementController._insert_slot(
+                session,
+                process_id,
+                requirement_id,
+                activity_id,
+                position_index,
+                hours,
+                number,
+            )
+            for requirement_id, activity_id, position_index, hours in generation.to_create
+        ]
+
+    @staticmethod
+    def _publish_generated(
+        session: Session,
+        process_id: uuid.UUID,
+        plan: TeachingPlan,
+        generation: _GenerationPlan,
+        created: list[HourRequirement],
+        live: list[HourRequirement],
+    ) -> None:
+        """Publish a committed generation on the process stream."""
+        number = generation.next_generation_number
         HourRequirementController.publish_event(
             session,
             process_id=process_id,
@@ -291,15 +388,6 @@ class HourRequirementController(DomainController):
                 "retired_count": len(generation.to_retire),
                 "live_slot_count": len(live),
             },
-        )
-        return RequirementGenerationResult(
-            generation_number=number,
-            created=[HourRequirementPublic.model_validate(r) for r in created],
-            created_count=len(created),
-            preserved_count=len(generation.to_preserve),
-            retired_count=len(generation.to_retire),
-            data=[HourRequirementPublic.model_validate(r) for r in live],
-            count=len(live),
         )
 
     # ── Reconciliation (plan §7.5, §9, §20.8) ────────────────────────────────
@@ -344,8 +432,63 @@ class HourRequirementController(DomainController):
             DomainController.get_process_or_404(session, process_id)
         )
         plan = HourRequirementController._require_reconcilable_plan(session, process_id)
-        generation = HourRequirementController._plan_generation(session, plan)
+        generation = HourRequirementController._reconcilable_generation(
+            session, process_id, plan, request
+        )
+        number = generation.next_generation_number
+        HourRequirementController._preserve_and_retire(session, generation)
 
+        # Resolve each assigned conflict explicitly: release the assignment and
+        # retire the old slot (plan §7.5, §9). The cancellation is audited so the
+        # removal is never silent.
+        released_ids = HourRequirementController._release_conflicts(
+            session, process_id, generation, current_user, request.reason
+        )
+
+        # Flush retirements (unassigned + conflicts) before any insert so a
+        # re-created position never collides with a retired row on the
+        # active-slot partial-unique index.
+        if generation.to_retire or generation.conflicts:
+            session.flush()
+
+        created = HourRequirementController._create_slots(
+            session, process_id, generation
+        )
+        resolved = HourRequirementController._replace_conflicts(
+            session, process_id, plan, generation, created
+        )
+        HourRequirementController._advance_plan(
+            session, process_id, plan, number, "activate reconciled requirements"
+        )
+        HourRequirementController._audit_reconciled(
+            session, process_id, current_user, plan, request.reason
+        )
+        session.commit()
+
+        for requirement in created:
+            session.refresh(requirement)
+        live = HourRequirementController._live_requirements(session, process_id)
+        result = HourRequirementController._reconciliation_result(
+            generation, resolved, released_ids, created, live
+        )
+        HourRequirementController._publish_reconciled(
+            session, process_id, plan.id, result, request.reason
+        )
+        return result
+
+    @staticmethod
+    def _reconcilable_generation(
+        session: Session,
+        process_id: uuid.UUID,
+        plan: TeachingPlan,
+        request: RequirementReconcileRequest,
+    ) -> _GenerationPlan:
+        """Plan the reconciliation, confirming the previewed conflict count.
+
+        The count is checked before and again after the feasibility gate, which
+        can change the plan's inputs (409 either way).
+        """
+        generation = HourRequirementController._plan_generation(session, plan)
         if request.expected_conflict_count != len(generation.conflicts):
             raise DomainHTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -368,18 +511,18 @@ class HourRequirementController(DomainController):
                 message="The reconciliation changed during feasibility evaluation; re-run reconciliation-preview and confirm the current count.",
                 params={},
             )
-        number = generation.next_generation_number
-        for requirement in generation.to_preserve:
-            requirement.last_validated_generation = number
-            session.add(requirement)
-        for requirement in generation.to_retire:
-            requirement.retired_generation = number
-            requirement.status = HourRequirementStatus.STALE
-            session.add(requirement)
+        return generation
 
-        # Resolve each assigned conflict explicitly: release the assignment and
-        # retire the old slot (plan §7.5, §9). The cancellation is audited so the
-        # removal is never silent.
+    @staticmethod
+    def _release_conflicts(
+        session: Session,
+        process_id: uuid.UUID,
+        generation: _GenerationPlan,
+        current_user: UserModel,
+        reason: str,
+    ) -> list[uuid.UUID]:
+        """Release each conflict's assignment and retire its slot (audited)."""
+        number = generation.next_generation_number
         released_ids: list[uuid.UUID] = []
         for conflict in generation.conflicts:
             assignment = conflict.assignment
@@ -400,28 +543,23 @@ class HourRequirementController(DomainController):
                 entity_id=assignment.id,
                 before=before,
                 after=assignment,
-                reason=request.reason,
+                reason=reason,
             )
+        return released_ids
 
-        # Flush retirements (unassigned + conflicts) before any insert so a
-        # re-created position never collides with a retired row on the
-        # active-slot partial-unique index.
-        if generation.to_retire or generation.conflicts:
-            session.flush()
+    @staticmethod
+    def _replace_conflicts(
+        session: Session,
+        process_id: uuid.UUID,
+        plan: TeachingPlan,
+        generation: _GenerationPlan,
+        created: list[HourRequirement],
+    ) -> list[RequirementConflictDetail]:
+        """Create the replacement slot of every value change; describe each conflict.
 
-        created: list[HourRequirement] = [
-            HourRequirementController._insert_slot(
-                session,
-                process_id,
-                requirement_id,
-                activity_id,
-                position_index,
-                hours,
-                number,
-            )
-            for requirement_id, activity_id, position_index, hours in generation.to_create
-        ]
-
+        Each replacement is appended to *created*.
+        """
+        number = generation.next_generation_number
         resolved: list[RequirementConflictDetail] = []
         for conflict in generation.conflicts:
             superseded_id: uuid.UUID | None = None
@@ -448,7 +586,17 @@ class HourRequirementController(DomainController):
             resolved.append(
                 HourRequirementController._conflict_detail(conflict, superseded_id)
             )
+        return resolved
 
+    @staticmethod
+    def _advance_plan(
+        session: Session,
+        process_id: uuid.UUID,
+        plan: TeachingPlan,
+        number: int,
+        operation: str,
+    ) -> None:
+        """Advance the plan to the new generation and confirm it is feasible."""
         plan.current_generation_number = number
         plan.requirements_generated_at = datetime.now(tz=timezone.utc)
         TeachingPlanController.apply_status_transition(
@@ -457,8 +605,18 @@ class HourRequirementController(DomainController):
         session.add(plan)
         session.flush()
         PlanReadinessGate.ensure_current_feasible(
-            session, process_id, operation="activate reconciled requirements"
+            session, process_id, operation=operation
         )
+
+    @staticmethod
+    def _audit_reconciled(
+        session: Session,
+        process_id: uuid.UUID,
+        current_user: UserModel,
+        plan: TeachingPlan,
+        reason: str,
+    ) -> None:
+        """Record the reconciliation's audit event on the plan."""
         HourRequirementController.record_audit_event(
             session,
             process_id=process_id,
@@ -468,34 +626,20 @@ class HourRequirementController(DomainController):
             entity_id=plan.id,
             before=None,
             after=plan,
-            reason=request.reason,
+            reason=reason,
         )
-        session.commit()
 
-        for requirement in created:
-            session.refresh(requirement)
-        live = HourRequirementController._live_requirements(session, process_id)
-        # A reconciliation released active assignments, so it is announced as its
-        # own event rather than a plain generation: the affected teachers' clients
-        # must refetch a selection they had already been granted (plan §9).
-        HourRequirementController.publish_event(
-            session,
-            process_id=process_id,
-            event_type=SseEventType.REQUIREMENTS_RECONCILED,
-            payload={
-                "teaching_plan_id": str(plan.id),
-                "generation_number": number,
-                "resolved_count": len(resolved),
-                "released_assignment_ids": [str(i) for i in released_ids],
-                "created_count": len(created),
-                "preserved_count": len(generation.to_preserve),
-                "retired_count": len(generation.to_retire),
-                "live_slot_count": len(live),
-                "reason": request.reason,
-            },
-        )
+    @staticmethod
+    def _reconciliation_result(
+        generation: _GenerationPlan,
+        resolved: list[RequirementConflictDetail],
+        released_ids: list[uuid.UUID],
+        created: list[HourRequirement],
+        live: list[HourRequirement],
+    ) -> RequirementReconciliationResult:
+        """Describe a committed reconciliation and the live slots after it."""
         return RequirementReconciliationResult(
-            generation_number=number,
+            generation_number=generation.next_generation_number,
             resolved=resolved,
             resolved_count=len(resolved),
             released_assignment_ids=released_ids,
@@ -505,6 +649,39 @@ class HourRequirementController(DomainController):
             retired_count=len(generation.to_retire),
             data=[HourRequirementPublic.model_validate(r) for r in live],
             count=len(live),
+        )
+
+    @staticmethod
+    def _publish_reconciled(
+        session: Session,
+        process_id: uuid.UUID,
+        plan_id: uuid.UUID,
+        result: RequirementReconciliationResult,
+        reason: str,
+    ) -> None:
+        """Publish a committed reconciliation on the process stream.
+
+        A reconciliation released active assignments, so it is announced as its
+        own event rather than a plain generation: the affected teachers' clients
+        must refetch a selection they had already been granted (plan §9).
+        """
+        HourRequirementController.publish_event(
+            session,
+            process_id=process_id,
+            event_type=SseEventType.REQUIREMENTS_RECONCILED,
+            payload={
+                "teaching_plan_id": str(plan_id),
+                "generation_number": result.generation_number,
+                "resolved_count": result.resolved_count,
+                "released_assignment_ids": [
+                    str(i) for i in result.released_assignment_ids
+                ],
+                "created_count": result.created_count,
+                "preserved_count": result.preserved_count,
+                "retired_count": result.retired_count,
+                "live_slot_count": result.count,
+                "reason": reason,
+            },
         )
 
     # ── Internal helpers ─────────────────────────────────────────────────────
@@ -521,8 +698,37 @@ class HourRequirementController(DomainController):
             next_generation_number=plan.current_generation_number + 1
         )
 
-        # Target slots: one per teacher position of every live activity, keyed by
-        # logical identity (activity, position), ordered by (activity id, index).
+        target = HourRequirementController._target_slots(session, plan)
+
+        # Current live slots (retired rows are already free), one per logical slot
+        # (guaranteed by the active-slot partial-unique index).
+        live = HourRequirementController._live_requirements(session, process_id)
+        live_by_slot = {(r.teaching_activity_id, r.position_index): r for r in live}
+        assignments = HourRequirementController._active_assignments_by_requirement(
+            session, process_id
+        )
+
+        for slot in sorted(target, key=lambda s: (str(s[0]), s[1])):
+            result.add_target(
+                plan.id, slot, target[slot], live_by_slot.get(slot), assignments
+            )
+
+        for slot in sorted(live_by_slot, key=lambda s: (str(s[0]), s[1])):
+            if slot in target:
+                continue
+            result.add_removed(live_by_slot[slot], assignments)
+
+        return result
+
+    @staticmethod
+    def _target_slots(
+        session: Session, plan: TeachingPlan
+    ) -> dict[tuple[uuid.UUID, int], Decimal]:
+        """Return the target hours of every teacher position of every live activity.
+
+        Keyed by logical identity (activity, position), ordered by
+        (activity id, index).
+        """
         activities = session.exec(
             select(TeachingActivity)
             .where(TeachingActivity.teaching_plan_id == plan.id)
@@ -535,72 +741,7 @@ class HourRequirementController(DomainController):
                 target[(activity.id, position)] = (
                     activity.teacher_weekly_hours_per_position
                 )
-
-        # Current live slots (retired rows are already free), one per logical slot
-        # (guaranteed by the active-slot partial-unique index).
-        live = HourRequirementController._live_requirements(session, process_id)
-        live_by_slot = {(r.teaching_activity_id, r.position_index): r for r in live}
-        assignments = HourRequirementController._active_assignments_by_requirement(
-            session, process_id
-        )
-
-        for slot in sorted(target, key=lambda s: (str(s[0]), s[1])):
-            hours = target[slot]
-            requirement = live_by_slot.get(slot)
-            if requirement is None:
-                result.to_create.append(
-                    (
-                        prospective_requirement_id(
-                            plan.id,
-                            result.next_generation_number,
-                            slot[0],
-                            slot[1],
-                        ),
-                        slot[0],
-                        slot[1],
-                        hours,
-                    )
-                )
-            elif _hours_equal(requirement.required_teacher_hours, hours):
-                result.to_preserve.append(requirement)
-            elif requirement.id in assignments:
-                # Value change on an assigned slot: a conflict — never rewritten
-                # in place; reconciliation retires it and creates a replacement.
-                result.conflicts.append(
-                    _Conflict(requirement, assignments[requirement.id], hours)
-                )
-            else:
-                # Value change on an unassigned slot: retire the old row and
-                # generate a fresh one for the same logical position (plan §20.8).
-                result.to_retire.append(requirement)
-                result.to_create.append(
-                    (
-                        prospective_requirement_id(
-                            plan.id,
-                            result.next_generation_number,
-                            slot[0],
-                            slot[1],
-                        ),
-                        slot[0],
-                        slot[1],
-                        hours,
-                    )
-                )
-
-        for slot in sorted(live_by_slot, key=lambda s: (str(s[0]), s[1])):
-            if slot in target:
-                continue
-            requirement = live_by_slot[slot]
-            if requirement.id in assignments:
-                # Removed position that is still assigned: a conflict (no target
-                # slot, so reconciliation retires it without a replacement).
-                result.conflicts.append(
-                    _Conflict(requirement, assignments[requirement.id], None)
-                )
-            else:
-                result.to_retire.append(requirement)
-
-        return result
+        return target
 
     @staticmethod
     def _to_preview(generation: _GenerationPlan) -> RequirementGenerationPreview:

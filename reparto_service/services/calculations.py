@@ -338,7 +338,48 @@ class AssignmentCalculationService:
             ).all()
         )
 
-        # Active assignment hours grouped by participant (one query).
+        assigned_by_teacher, count_by_teacher = (
+            AssignmentCalculationService._active_hours_by_teacher(session, process_id)
+        )
+
+        participants: list[ParticipantBalance] = []
+        total_target = _ZERO
+        for process_teacher, profile in teacher_rows:
+            participant = AssignmentCalculationService._participant_balance(
+                process_teacher,
+                profile,
+                assigned_by_teacher.get(process_teacher.id, _ZERO),
+                count_by_teacher.get(process_teacher.id, 0),
+            )
+            if process_teacher.status == ProcessTeacherStatus.ACTIVE:
+                total_target += process_teacher.target_weekly_hours
+            participants.append(participant)
+        participants.sort(
+            key=lambda p: (p.display_name.casefold(), str(p.process_teacher_id))
+        )
+
+        total_target = quantize_hours(total_target)
+        total_assigned = quantize_hours(sum(assigned_by_teacher.values(), _ZERO))
+        total_slots, assigned_slots = AssignmentCalculationService._slot_counts(
+            session, process_id
+        )
+
+        return AssignmentSummary(
+            assignment_process_id=process_id,
+            total_target_hours=total_target,
+            total_assigned_hours=total_assigned,
+            total_remaining_hours=quantize_hours(total_target - total_assigned),
+            total_slots=total_slots,
+            assigned_slots=assigned_slots,
+            available_slots=total_slots - assigned_slots,
+            participants=participants,
+        )
+
+    @staticmethod
+    def _active_hours_by_teacher(
+        session: Session, process_id: uuid.UUID
+    ) -> tuple[dict[uuid.UUID, Decimal], dict[uuid.UUID, int]]:
+        """Active assignment hours and counts grouped by participant (one query)."""
         assigned_by_teacher: dict[uuid.UUID, Decimal] = {}
         count_by_teacher: dict[uuid.UUID, int] = {}
         assignment_rows = session.exec(
@@ -355,40 +396,37 @@ class AssignmentCalculationService:
                 assigned_by_teacher.get(teacher_id, _ZERO) + hours
             )
             count_by_teacher[teacher_id] = count_by_teacher.get(teacher_id, 0) + 1
+        return assigned_by_teacher, count_by_teacher
 
-        participants: list[ParticipantBalance] = []
-        total_target = _ZERO
-        for process_teacher, profile in teacher_rows:
-            assigned = assigned_by_teacher.get(process_teacher.id, _ZERO)
-            target = process_teacher.target_weekly_hours
-            remaining = quantize_hours(target - assigned)
-            if process_teacher.status == ProcessTeacherStatus.ACTIVE:
-                total_target += target
-            participants.append(
-                ParticipantBalance(
-                    process_teacher_id=process_teacher.id,
-                    teacher_profile_id=profile.id,
-                    display_name=profile.display_name,
-                    base_weekly_hours=process_teacher.base_weekly_hours,
-                    extra_weekly_hours=process_teacher.extra_weekly_hours,
-                    target_weekly_hours=target,
-                    assigned_weekly_hours=assigned,
-                    remaining_weekly_hours=remaining,
-                    is_overloaded=process_teacher.extra_weekly_hours > _ZERO,
-                    assignment_count=count_by_teacher.get(process_teacher.id, 0),
-                    state=AssignmentCalculationService.compute_participant_state(
-                        process_teacher, remaining
-                    ),
-                )
-            )
-        participants.sort(
-            key=lambda p: (p.display_name.casefold(), str(p.process_teacher_id))
+    @staticmethod
+    def _participant_balance(
+        process_teacher: ProcessTeacher,
+        profile: TeacherProfile,
+        assigned: Decimal,
+        assignment_count: int,
+    ) -> ParticipantBalance:
+        """One participant's balance against their target."""
+        target = process_teacher.target_weekly_hours
+        remaining = quantize_hours(target - assigned)
+        return ParticipantBalance(
+            process_teacher_id=process_teacher.id,
+            teacher_profile_id=profile.id,
+            display_name=profile.display_name,
+            base_weekly_hours=process_teacher.base_weekly_hours,
+            extra_weekly_hours=process_teacher.extra_weekly_hours,
+            target_weekly_hours=target,
+            assigned_weekly_hours=assigned,
+            remaining_weekly_hours=remaining,
+            is_overloaded=process_teacher.extra_weekly_hours > _ZERO,
+            assignment_count=assignment_count,
+            state=AssignmentCalculationService.compute_participant_state(
+                process_teacher, remaining
+            ),
         )
 
-        total_target = quantize_hours(total_target)
-        total_assigned = quantize_hours(sum(assigned_by_teacher.values(), _ZERO))
-
-        # Live requirement slots and how many are occupied.
+    @staticmethod
+    def _slot_counts(session: Session, process_id: uuid.UUID) -> tuple[int, int]:
+        """Live requirement slots and how many are occupied."""
         live_requirements = list(
             session.exec(
                 select(HourRequirement.id)
@@ -405,17 +443,7 @@ class AssignmentCalculationService:
         )
         total_slots = len(live_requirements)
         assigned_slots = sum(1 for rid in live_requirements if rid in occupied_ids)
-
-        return AssignmentSummary(
-            assignment_process_id=process_id,
-            total_target_hours=total_target,
-            total_assigned_hours=total_assigned,
-            total_remaining_hours=quantize_hours(total_target - total_assigned),
-            total_slots=total_slots,
-            assigned_slots=assigned_slots,
-            available_slots=total_slots - assigned_slots,
-            participants=participants,
-        )
+        return total_slots, assigned_slots
 
 
 __all__ = [

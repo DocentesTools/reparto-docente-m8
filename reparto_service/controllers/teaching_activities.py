@@ -153,26 +153,9 @@ class TeachingActivityController(DomainController):
             session, process_id, subject, activity_in.group_subject_ids
         )
 
-        activity = TeachingActivity(
-            teaching_plan_id=plan.id,
-            subject_id=subject.id,
-            allocation_category=activity_in.allocation_category,
-            activity_type=activity_in.activity_type,
-            group_weekly_hours_per_group=activity_in.group_weekly_hours_per_group,
-            teacher_weekly_hours_per_position=(
-                activity_in.teacher_weekly_hours_per_position
-            ),
-            required_teacher_count=activity_in.required_teacher_count,
-            source=TeachingActivitySource.SECONDARY_MANUAL,
-            notes=activity_in.notes,
+        activity = TeachingActivityController._add_secondary_activity(
+            session, plan, subject, activity_in, link_ids
         )
-        session.add(activity)
-        for cell_id in link_ids:
-            session.add(
-                TeachingActivityGroup(
-                    teaching_activity_id=activity.id, group_subject_id=cell_id
-                )
-            )
         TeachingActivityController.record_audit_event(
             session,
             process_id=process_id,
@@ -258,48 +241,23 @@ class TeachingActivityController(DomainController):
         Links and historical requirements remain intact for audit/version reads.
         """
 
-        activity = TeachingActivityController._get_or_404(
-            session, process_id, activity_id, lock=True
+        activity, plan = TeachingActivityController._lock_retirable(
+            session, process_id, activity_id
         )
-        DomainController.ensure_process_mutable(
-            DomainController.get_process_or_404(session, process_id)
-        )
-        plan = TeachingActivityController._plan_row(session, process_id, lock=True)
-        if plan is None:
-            raise DomainHTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="teaching_activities.activity_has_no_owning_teaching_plan",
-                message="The activity has no owning teaching plan.",
-                params={},
-            )
-        if activity.retired_at is not None:
-            raise DomainHTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="teaching_activities.teaching_activity_is_already_retired",
-                message="The teaching activity is already retired.",
-                params={},
-            )
 
         before = TeachingActivity.model_validate(activity.model_dump())
         requirements = TeachingActivityController._live_requirements(
             session, activity.id
         )
-        if not requirements and plan.status not in _MUTABLE_PLAN_STATUSES:
-            raise DomainHTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                code="teaching_activities.activity_without_generated_requirements_can_be_retired_only",
-                message="An activity without generated requirements can be retired only while its teaching plan is unlocked.",
-                params={},
-            )
+        TeachingActivityController._ensure_unlocked_without_slots(plan, requirements)
         assigned_ids = TeachingActivityController._assigned_requirement_ids(
             session, process_id, requirements
         )
         activity.retired_at = datetime.now(tz=timezone.utc)
         session.add(activity)
-        for requirement in requirements:
-            if requirement.id in assigned_ids:
-                requirement.status = HourRequirementStatus.RECONCILIATION_REQUIRED
-                session.add(requirement)
+        TeachingActivityController._flag_assigned_requirements(
+            session, requirements, assigned_ids
+        )
         TeachingActivityController._advance_plan_after_retirement(
             session,
             plan,
@@ -324,6 +282,59 @@ class TeachingActivityController(DomainController):
                 session, process_id
             )
         return TeachingActivityController._to_public(session, activity)
+
+    @staticmethod
+    def _lock_retirable(
+        session: Session, process_id: uuid.UUID, activity_id: uuid.UUID
+    ) -> tuple[TeachingActivity, TeachingPlan]:
+        """Lock a live activity and its plan for retirement, or refuse (409)."""
+        activity = TeachingActivityController._get_or_404(
+            session, process_id, activity_id, lock=True
+        )
+        DomainController.ensure_process_mutable(
+            DomainController.get_process_or_404(session, process_id)
+        )
+        plan = TeachingActivityController._plan_row(session, process_id, lock=True)
+        if plan is None:
+            raise DomainHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="teaching_activities.activity_has_no_owning_teaching_plan",
+                message="The activity has no owning teaching plan.",
+                params={},
+            )
+        if activity.retired_at is not None:
+            raise DomainHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="teaching_activities.teaching_activity_is_already_retired",
+                message="The teaching activity is already retired.",
+                params={},
+            )
+        return activity, plan
+
+    @staticmethod
+    def _ensure_unlocked_without_slots(
+        plan: TeachingPlan, requirements: list[HourRequirement]
+    ) -> None:
+        """Refuse retiring an activity with no slots while its plan is locked."""
+        if not requirements and plan.status not in _MUTABLE_PLAN_STATUSES:
+            raise DomainHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="teaching_activities.activity_without_generated_requirements_can_be_retired_only",
+                message="An activity without generated requirements can be retired only while its teaching plan is unlocked.",
+                params={},
+            )
+
+    @staticmethod
+    def _flag_assigned_requirements(
+        session: Session,
+        requirements: list[HourRequirement],
+        assigned_ids: set[uuid.UUID],
+    ) -> None:
+        """Mark the retired activity's assigned slots for reconciliation."""
+        for requirement in requirements:
+            if requirement.id in assigned_ids:
+                requirement.status = HourRequirementStatus.RECONCILIATION_REQUIRED
+                session.add(requirement)
 
     # ── Main-activity materialization (plan §7.3, §20.10) ────────────────────
 
@@ -366,27 +377,8 @@ class TeachingActivityController(DomainController):
             if cell.id in already:
                 skipped.append(cell.id)
                 continue
-            activity = TeachingActivity(
-                teaching_plan_id=plan.id,
-                subject_id=cell.subject_id,
-                allocation_category=SubjectAllocationCategory.MAIN,
-                activity_type=subject.activity_type,
-                group_weekly_hours_per_group=_first_hours(
-                    cell.group_weekly_hours, subject.default_group_weekly_hours
-                ),
-                teacher_weekly_hours_per_position=_first_hours(
-                    cell.teacher_weekly_hours_per_position,
-                    subject.default_teacher_weekly_hours_per_position,
-                ),
-                required_teacher_count=cell.required_teacher_count,
-                source=TeachingActivitySource.MAIN_GENERATED,
-                source_group_subject_id=cell.id,
-            )
-            session.add(activity)
-            session.add(
-                TeachingActivityGroup(
-                    teaching_activity_id=activity.id, group_subject_id=cell.id
-                )
+            activity = TeachingActivityController._add_main_activity(
+                session, plan, cell, subject
             )
             TeachingActivityController.record_audit_event(
                 session,
@@ -417,6 +409,69 @@ class TeachingActivityController(DomainController):
         )
 
     # ── Internal helpers ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _add_secondary_activity(
+        session: Session,
+        plan: TeachingPlan,
+        subject: Subject,
+        activity_in: TeachingActivityCreate,
+        link_ids: list[uuid.UUID],
+    ) -> TeachingActivity:
+        """Add a SECONDARY_MANUAL activity and its validated group links."""
+        activity = TeachingActivity(
+            teaching_plan_id=plan.id,
+            subject_id=subject.id,
+            allocation_category=activity_in.allocation_category,
+            activity_type=activity_in.activity_type,
+            group_weekly_hours_per_group=activity_in.group_weekly_hours_per_group,
+            teacher_weekly_hours_per_position=(
+                activity_in.teacher_weekly_hours_per_position
+            ),
+            required_teacher_count=activity_in.required_teacher_count,
+            source=TeachingActivitySource.SECONDARY_MANUAL,
+            notes=activity_in.notes,
+        )
+        session.add(activity)
+        for cell_id in link_ids:
+            session.add(
+                TeachingActivityGroup(
+                    teaching_activity_id=activity.id, group_subject_id=cell_id
+                )
+            )
+        return activity
+
+    @staticmethod
+    def _add_main_activity(
+        session: Session,
+        plan: TeachingPlan,
+        cell: GroupSubject,
+        subject: Subject,
+    ) -> TeachingActivity:
+        """Add the MAIN_GENERATED activity of one main cell and its one link."""
+        activity = TeachingActivity(
+            teaching_plan_id=plan.id,
+            subject_id=cell.subject_id,
+            allocation_category=SubjectAllocationCategory.MAIN,
+            activity_type=subject.activity_type,
+            group_weekly_hours_per_group=_first_hours(
+                cell.group_weekly_hours, subject.default_group_weekly_hours
+            ),
+            teacher_weekly_hours_per_position=_first_hours(
+                cell.teacher_weekly_hours_per_position,
+                subject.default_teacher_weekly_hours_per_position,
+            ),
+            required_teacher_count=cell.required_teacher_count,
+            source=TeachingActivitySource.MAIN_GENERATED,
+            source_group_subject_id=cell.id,
+        )
+        session.add(activity)
+        session.add(
+            TeachingActivityGroup(
+                teaching_activity_id=activity.id, group_subject_id=cell.id
+            )
+        )
+        return activity
 
     @staticmethod
     def _plan_row(
@@ -602,17 +657,8 @@ class TeachingActivityController(DomainController):
         return subject
 
     @staticmethod
-    def _validate_links(
-        session: Session,
-        process_id: uuid.UUID,
-        subject: Subject,
-        group_subject_ids: list[uuid.UUID],
-    ) -> list[uuid.UUID]:
-        """Validate the requested links and return the de-duplicated cell IDs.
-
-        Enforces plan §5.7 / §20.10 (cells in-process and same subject), the
-        no-duplicate rule and the §5.6/§5.3 link-count policy.
-        """
+    def _unique_link_ids(group_subject_ids: list[uuid.UUID]) -> list[uuid.UUID]:
+        """Return the requested cell IDs in order, refusing a duplicate (400)."""
         seen: list[uuid.UUID] = []
         for cell_id in group_subject_ids:
             if cell_id in seen:
@@ -623,8 +669,11 @@ class TeachingActivityController(DomainController):
                     params={"cell_id": cell_id},
                 )
             seen.append(cell_id)
+        return seen
 
-        cell_count = len(seen)
+    @staticmethod
+    def _check_link_count(subject: Subject, cell_count: int) -> None:
+        """Enforce the subject's zero/multiple-group link policy (plan §5.6)."""
         if cell_count == 0 and not subject.allows_zero_groups:
             raise DomainHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -640,22 +689,45 @@ class TeachingActivityController(DomainController):
                 params={},
             )
 
+    @staticmethod
+    def _check_link_cell(
+        session: Session, process_id: uuid.UUID, subject: Subject, cell_id: uuid.UUID
+    ) -> None:
+        """Refuse a cell outside the process (404) or of another subject (400)."""
+        cell = session.get(GroupSubject, cell_id)
+        if cell is None or cell.assignment_process_id != process_id:
+            raise DomainHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="teaching_activities.groupsubject_not_found_process",
+                message=f"GroupSubject {cell_id} not found in process {process_id}.",
+                params={"cell_id": cell_id, "process_id": process_id},
+            )
+        if cell.subject_id != subject.id:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="teaching_activities.linked_group_subject_teaches_different_subject_than_activity",
+                message=f"Linked group-subject {cell_id} teaches a different subject than the activity (plan §5.7).",
+                params={"cell_id": cell_id},
+            )
+
+    @staticmethod
+    def _validate_links(
+        session: Session,
+        process_id: uuid.UUID,
+        subject: Subject,
+        group_subject_ids: list[uuid.UUID],
+    ) -> list[uuid.UUID]:
+        """Validate the requested links and return the de-duplicated cell IDs.
+
+        Enforces plan §5.7 / §20.10 (cells in-process and same subject), the
+        no-duplicate rule and the §5.6/§5.3 link-count policy.
+        """
+        seen = TeachingActivityController._unique_link_ids(group_subject_ids)
+        TeachingActivityController._check_link_count(subject, len(seen))
         for cell_id in seen:
-            cell = session.get(GroupSubject, cell_id)
-            if cell is None or cell.assignment_process_id != process_id:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="teaching_activities.groupsubject_not_found_process",
-                    message=f"GroupSubject {cell_id} not found in process {process_id}.",
-                    params={"cell_id": cell_id, "process_id": process_id},
-                )
-            if cell.subject_id != subject.id:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="teaching_activities.linked_group_subject_teaches_different_subject_than_activity",
-                    message=f"Linked group-subject {cell_id} teaches a different subject than the activity (plan §5.7).",
-                    params={"cell_id": cell_id},
-                )
+            TeachingActivityController._check_link_cell(
+                session, process_id, subject, cell_id
+            )
         return seen
 
     @staticmethod

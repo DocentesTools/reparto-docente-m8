@@ -29,6 +29,8 @@ identically.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -72,6 +74,66 @@ _COMPARED_SECTIONS = (
     "requirements",
     "teachers",
 )
+
+
+@dataclass(frozen=True)
+class _HourTotals:
+    """The hour totals one snapshot is compared on (plan §10.3)."""
+
+    allocation: Optional[Decimal]
+    group: Decimal
+    teacher: Decimal
+    target: Decimal
+
+    @classmethod
+    def of(cls, snapshot: dict[str, Any]) -> _HourTotals:
+        return cls(
+            allocation=SnapshotService._opt_hours(snapshot.get("current_allocation")),
+            group=SnapshotService._balance_total(snapshot, "group", "total_group_load"),
+            teacher=SnapshotService._balance_total(
+                snapshot, "teacher", "total_teacher_load"
+            ),
+            target=SnapshotService._target_total(snapshot),
+        )
+
+    def allocation_delta(self, left: _HourTotals) -> Optional[str]:
+        """This allocation minus *left*'s, or None when either has none."""
+        if left.allocation is None or self.allocation is None:
+            return None
+        return str(quantize_hours(self.allocation - left.allocation))
+
+
+@dataclass(frozen=True)
+class _SetChanges:
+    """Which structural dimensions differ between two snapshots (plan §10.3)."""
+
+    subject_categories: bool
+    activity_ids: bool
+    group_links: bool
+    position_count: bool
+    participant_targets: bool
+    generation: bool
+
+    @classmethod
+    def between(cls, left: dict[str, Any], right: dict[str, Any]) -> _SetChanges:
+        def differs(reader: Callable[[dict[str, Any]], object]) -> bool:
+            return reader(left) != reader(right)
+
+        return cls(
+            subject_categories=differs(SnapshotService._subject_categories),
+            activity_ids=differs(SnapshotService._activity_ids),
+            group_links=differs(SnapshotService._group_links),
+            position_count=differs(SnapshotService._position_count),
+            participant_targets=differs(SnapshotService._participant_targets),
+            generation=differs(SnapshotService._generation_fingerprint),
+        )
+
+
+def _count_delta(left: dict[str, Any], right: dict[str, Any], section: str) -> int:
+    """The right-minus-left number of entries in a snapshot *section*."""
+    return len(SnapshotService._list(right, section)) - len(
+        SnapshotService._list(left, section)
+    )
 
 
 class SnapshotService:
@@ -295,19 +357,9 @@ class SnapshotService:
         right: dict[str, Any],
     ) -> VersionComparison:
         """Reduce two snapshots to the plan §10.3 comparison dimensions."""
-        left_alloc = SnapshotService._opt_hours(left.get("current_allocation"))
-        right_alloc = SnapshotService._opt_hours(right.get("current_allocation"))
-
-        left_group = SnapshotService._balance_total(left, "group", "total_group_load")
-        right_group = SnapshotService._balance_total(right, "group", "total_group_load")
-        left_teacher = SnapshotService._balance_total(
-            left, "teacher", "total_teacher_load"
-        )
-        right_teacher = SnapshotService._balance_total(
-            right, "teacher", "total_teacher_load"
-        )
-        left_target = SnapshotService._target_total(left)
-        right_target = SnapshotService._target_total(right)
+        left_hours = _HourTotals.of(left)
+        right_hours = _HourTotals.of(right)
+        changes = _SetChanges.between(left, right)
 
         changed_sections = [
             section
@@ -319,59 +371,30 @@ class SnapshotService:
             left_version_id=left_version_id,
             right_version_id=right_version_id,
             changed_sections=changed_sections,
-            allocation_changed=left_alloc != right_alloc,
-            group_hours_changed=left_group != right_group,
-            teacher_load_changed=left_teacher != right_teacher,
-            subject_category_changed=(
-                SnapshotService._subject_categories(left)
-                != SnapshotService._subject_categories(right)
+            allocation_changed=left_hours.allocation != right_hours.allocation,
+            group_hours_changed=left_hours.group != right_hours.group,
+            teacher_load_changed=left_hours.teacher != right_hours.teacher,
+            subject_category_changed=changes.subject_categories,
+            activity_added_or_removed=changes.activity_ids,
+            group_link_added_or_removed=changes.group_links,
+            teacher_position_count_changed=changes.position_count,
+            participant_target_changed=changes.participant_targets,
+            requirement_generation_changed=changes.generation,
+            allocation_delta=right_hours.allocation_delta(left_hours),
+            group_load_delta=str(quantize_hours(right_hours.group - left_hours.group)),
+            teacher_load_delta=str(
+                quantize_hours(right_hours.teacher - left_hours.teacher)
             ),
-            activity_added_or_removed=(
-                SnapshotService._activity_ids(left)
-                != SnapshotService._activity_ids(right)
-            ),
-            group_link_added_or_removed=(
-                SnapshotService._group_links(left)
-                != SnapshotService._group_links(right)
-            ),
-            teacher_position_count_changed=(
-                SnapshotService._position_count(left)
-                != SnapshotService._position_count(right)
-            ),
-            participant_target_changed=(
-                SnapshotService._participant_targets(left)
-                != SnapshotService._participant_targets(right)
-            ),
-            requirement_generation_changed=(
-                SnapshotService._generation_fingerprint(left)
-                != SnapshotService._generation_fingerprint(right)
-            ),
-            allocation_delta=(
-                None
-                if left_alloc is None or right_alloc is None
-                else str(quantize_hours(right_alloc - left_alloc))
-            ),
-            group_load_delta=str(quantize_hours(right_group - left_group)),
-            teacher_load_delta=str(quantize_hours(right_teacher - left_teacher)),
             participant_target_total_delta=str(
-                quantize_hours(right_target - left_target)
+                quantize_hours(right_hours.target - left_hours.target)
             ),
             generation_number_delta=(
                 SnapshotService._generation_number(right)
                 - SnapshotService._generation_number(left)
             ),
-            teacher_count_delta=(
-                len(SnapshotService._list(right, "teachers"))
-                - len(SnapshotService._list(left, "teachers"))
-            ),
-            activity_count_delta=(
-                len(SnapshotService._list(right, "teaching_activities"))
-                - len(SnapshotService._list(left, "teaching_activities"))
-            ),
-            requirement_count_delta=(
-                len(SnapshotService._list(right, "requirements"))
-                - len(SnapshotService._list(left, "requirements"))
-            ),
+            teacher_count_delta=_count_delta(left, right, "teachers"),
+            activity_count_delta=_count_delta(left, right, "teaching_activities"),
+            requirement_count_delta=_count_delta(left, right, "requirements"),
         )
 
     # ── Comparison helpers ────────────────────────────────────────────────────

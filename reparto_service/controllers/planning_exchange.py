@@ -52,6 +52,7 @@ from reparto_service.enums import (
 from reparto_service.schemas.exchange import (
     PlanningExportActivity,
     PlanningExportArtifact,
+    PlanningImportActivity,
     PlanningImportRequest,
     PlanningImportResult,
 )
@@ -127,30 +128,9 @@ class PlanningExchangeController(DomainController):
 
         created: list[uuid.UUID] = []
         for item in payload.activities:
-            subject = TeachingActivityController._get_subject_or_404(
-                session, process_id, item.subject_id
+            activity = PlanningExchangeController._import_activity(
+                session, process_id, plan, item
             )
-            link_ids = TeachingActivityController._validate_links(
-                session, process_id, subject, item.group_subject_ids
-            )
-            activity = TeachingActivity(
-                teaching_plan_id=plan.id,
-                subject_id=subject.id,
-                allocation_category=item.allocation_category,
-                activity_type=item.activity_type,
-                group_weekly_hours_per_group=item.group_weekly_hours_per_group,
-                teacher_weekly_hours_per_position=item.teacher_weekly_hours_per_position,
-                required_teacher_count=item.required_teacher_count,
-                source=TeachingActivitySource.IMPORTED,
-                notes=item.notes,
-            )
-            session.add(activity)
-            for cell_id in link_ids:
-                session.add(
-                    TeachingActivityGroup(
-                        teaching_activity_id=activity.id, group_subject_id=cell_id
-                    )
-                )
             PlanningExchangeController.record_audit_event(
                 session,
                 process_id=process_id,
@@ -173,6 +153,40 @@ class PlanningExchangeController(DomainController):
         )
 
     # ── Internal helpers ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _import_activity(
+        session: Session,
+        process_id: uuid.UUID,
+        plan: TeachingPlan,
+        item: PlanningImportActivity,
+    ) -> TeachingActivity:
+        """Add one validated IMPORTED activity and its group links."""
+        subject = TeachingActivityController._get_subject_or_404(
+            session, process_id, item.subject_id
+        )
+        link_ids = TeachingActivityController._validate_links(
+            session, process_id, subject, item.group_subject_ids
+        )
+        activity = TeachingActivity(
+            teaching_plan_id=plan.id,
+            subject_id=subject.id,
+            allocation_category=item.allocation_category,
+            activity_type=item.activity_type,
+            group_weekly_hours_per_group=item.group_weekly_hours_per_group,
+            teacher_weekly_hours_per_position=item.teacher_weekly_hours_per_position,
+            required_teacher_count=item.required_teacher_count,
+            source=TeachingActivitySource.IMPORTED,
+            notes=item.notes,
+        )
+        session.add(activity)
+        for cell_id in link_ids:
+            session.add(
+                TeachingActivityGroup(
+                    teaching_activity_id=activity.id, group_subject_id=cell_id
+                )
+            )
+        return activity
 
     @staticmethod
     def _plan_or_404(session: Session, process_id: uuid.UUID) -> TeachingPlan:

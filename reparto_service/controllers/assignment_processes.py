@@ -25,6 +25,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Any
 
 from fastapi import status
 from fastapi_m8 import UserModel
@@ -315,27 +316,7 @@ class AssignmentProcessController(DomainController):
         target = DomainController.get_process_or_404(session, target_process_id)
         source = DomainController.get_process_or_404(session, source_process_id)
         before = AssignmentProcess.model_validate(target.model_dump())
-        if target.id == source.id:
-            raise DomainHTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="assignment_processes.source_and_target_process_must_differ",
-                message="Source and target process must differ.",
-                params={},
-            )
-        if target.school_id != source.school_id:
-            raise DomainHTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="assignment_processes.source_and_target_processes_must_belong_same_school",
-                message="Source and target processes must belong to the same school.",
-                params={},
-            )
-        if target.status != AssignmentProcessStatus.DRAFT:
-            raise DomainHTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="assignment_processes.copy_is_only_allowed_into_process_status_draft",
-                message="Copy is only allowed into a process in status 'draft'.",
-                params={},
-            )
+        AssignmentProcessController._ensure_copyable(target, source)
         AssignmentProcessController._ensure_target_empty(session, target.id)
         subject_map, cell_map = AssignmentProcessController._copy_structure(
             session, source, target
@@ -366,74 +347,76 @@ class AssignmentProcessController(DomainController):
     @staticmethod
     def _ensure_target_empty(session: Session, target_id: uuid.UUID) -> None:
         """Refuse the copy if the target process already carries data."""
-        if (
-            session.exec(
-                select(func.count())
-                .select_from(ProcessTeacher)
-                .where(ProcessTeacher.assignment_process_id == target_id)
-            ).one()
-            > 0
-        ):
+        if AssignmentProcessController._has_rows(session, ProcessTeacher, target_id):
             raise DomainHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 code="assignment_processes.target_process_already_has_teachers",
                 message="Target process already has teachers.",
                 params={},
             )
-        if (
-            session.exec(
-                select(func.count())
-                .select_from(Subject)
-                .where(Subject.assignment_process_id == target_id)
-            ).one()
-            > 0
-        ):
+        if AssignmentProcessController._has_rows(session, Subject, target_id):
             raise DomainHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 code="assignment_processes.target_process_already_has_subjects",
                 message="Target process already has subjects.",
                 params={},
             )
-        if (
-            session.exec(
-                select(func.count())
-                .select_from(TeachingGroup)
-                .where(TeachingGroup.assignment_process_id == target_id)
-            ).one()
-            > 0
-        ):
+        if AssignmentProcessController._has_rows(session, TeachingGroup, target_id):
             raise DomainHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 code="assignment_processes.target_process_already_has_teaching_groups",
                 message="Target process already has teaching groups.",
                 params={},
             )
-        if (
-            session.exec(
-                select(func.count())
-                .select_from(GroupSubject)
-                .where(GroupSubject.assignment_process_id == target_id)
-            ).one()
-            > 0
-        ):
+        if AssignmentProcessController._has_rows(session, GroupSubject, target_id):
             raise DomainHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 code="assignment_processes.target_process_already_has_group_subject_cells",
                 message="Target process already has group-subject cells.",
                 params={},
             )
-        if (
-            session.exec(
-                select(func.count())
-                .select_from(TeachingPlan)
-                .where(TeachingPlan.assignment_process_id == target_id)
-            ).one()
-            > 0
-        ):
+        if AssignmentProcessController._has_rows(session, TeachingPlan, target_id):
             raise DomainHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 code="assignment_processes.target_process_already_has_teaching_plan",
                 message="Target process already has a teaching plan.",
+                params={},
+            )
+
+    @staticmethod
+    def _has_rows(session: Session, model: Any, process_id: uuid.UUID) -> bool:
+        """Whether the process already owns at least one row of *model*."""
+        return (
+            session.exec(
+                select(func.count())
+                .select_from(model)
+                .where(model.assignment_process_id == process_id)
+            ).one()
+            > 0
+        )
+
+    @staticmethod
+    def _ensure_copyable(target: AssignmentProcess, source: AssignmentProcess) -> None:
+        """Refuse a copy onto itself, across schools, or into a non-draft (400)."""
+        if target.id == source.id:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="assignment_processes.source_and_target_process_must_differ",
+                message="Source and target process must differ.",
+                params={},
+            )
+        if target.school_id != source.school_id:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="assignment_processes.source_and_target_processes_must_belong_same_school",
+                message="Source and target processes must belong to the same school.",
+                params={},
+            )
+        if target.status != AssignmentProcessStatus.DRAFT:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="assignment_processes.copy_is_only_allowed_into_process_status_draft",
+                message="Copy is only allowed into a process in status 'draft'.",
                 params={},
             )
 
@@ -456,9 +439,23 @@ class AssignmentProcessController(DomainController):
         Returns the source→target id maps for subjects and group-subject cells
         so the optional activity-template copy can remap its references.
         """
+        subject_map = AssignmentProcessController._copy_subjects(
+            session, source, target
+        )
+        group_map = AssignmentProcessController._copy_groups(session, source, target)
+        AssignmentProcessController._copy_teachers(session, source, target)
+        cell_map = AssignmentProcessController._copy_cells(
+            session, source, target, group_map, subject_map
+        )
+        session.flush()
+        return subject_map, cell_map
+
+    @staticmethod
+    def _copy_subjects(
+        session: Session, source: AssignmentProcess, target: AssignmentProcess
+    ) -> dict[uuid.UUID, uuid.UUID]:
+        """Copy the source's subjects and defaults; return the id map."""
         subject_map: dict[uuid.UUID, uuid.UUID] = {}
-        group_map: dict[uuid.UUID, uuid.UUID] = {}
-        cell_map: dict[uuid.UUID, uuid.UUID] = {}
         for subject in session.exec(
             select(Subject).where(Subject.assignment_process_id == source.id)
         ).all():
@@ -478,6 +475,14 @@ class AssignmentProcessController(DomainController):
             )
             subject_map[subject.id] = copied_subject.id
             session.add(copied_subject)
+        return subject_map
+
+    @staticmethod
+    def _copy_groups(
+        session: Session, source: AssignmentProcess, target: AssignmentProcess
+    ) -> dict[uuid.UUID, uuid.UUID]:
+        """Copy the source's teaching groups; return the id map."""
+        group_map: dict[uuid.UUID, uuid.UUID] = {}
         for group in session.exec(
             select(TeachingGroup).where(
                 TeachingGroup.assignment_process_id == source.id
@@ -493,6 +498,13 @@ class AssignmentProcessController(DomainController):
             )
             group_map[group.id] = copied_group.id
             session.add(copied_group)
+        return group_map
+
+    @staticmethod
+    def _copy_teachers(
+        session: Session, source: AssignmentProcess, target: AssignmentProcess
+    ) -> None:
+        """Copy the participants, dropping their extra-hour approvals (§10.1)."""
         for teacher in session.exec(
             select(ProcessTeacher).where(
                 ProcessTeacher.assignment_process_id == source.id
@@ -519,6 +531,17 @@ class AssignmentProcessController(DomainController):
                     status=teacher.status,
                 )
             )
+
+    @staticmethod
+    def _copy_cells(
+        session: Session,
+        source: AssignmentProcess,
+        target: AssignmentProcess,
+        group_map: dict[uuid.UUID, uuid.UUID],
+        subject_map: dict[uuid.UUID, uuid.UUID],
+    ) -> dict[uuid.UUID, uuid.UUID]:
+        """Copy the group-subject cells onto the copied groups and subjects."""
+        cell_map: dict[uuid.UUID, uuid.UUID] = {}
         for cell in session.exec(
             select(GroupSubject).where(GroupSubject.assignment_process_id == source.id)
         ).all():
@@ -536,8 +559,7 @@ class AssignmentProcessController(DomainController):
             )
             cell_map[cell.id] = copied_cell.id
             session.add(copied_cell)
-        session.flush()
-        return subject_map, cell_map
+        return cell_map
 
     @staticmethod
     def _copy_activity_templates(
@@ -583,32 +605,45 @@ class AssignmentProcessController(DomainController):
                 or activity.retired_at is not None
             ):
                 continue
-            copied_activity = TeachingActivity(
-                teaching_plan_id=target_plan.id,
-                subject_id=subject_map[activity.subject_id],
-                allocation_category=activity.allocation_category,
-                activity_type=activity.activity_type,
-                group_weekly_hours_per_group=activity.group_weekly_hours_per_group,
-                teacher_weekly_hours_per_position=(
-                    activity.teacher_weekly_hours_per_position
-                ),
-                required_teacher_count=activity.required_teacher_count,
-                source=TeachingActivitySource.SECONDARY_MANUAL,
-                notes=activity.notes,
+            AssignmentProcessController._copy_activity(
+                session, activity, target_plan, subject_map, cell_map
             )
-            session.add(copied_activity)
-            for link in session.exec(
-                select(TeachingActivityGroup).where(
-                    TeachingActivityGroup.teaching_activity_id == activity.id
-                )
-            ).all():
-                session.add(
-                    TeachingActivityGroup(
-                        teaching_activity_id=copied_activity.id,
-                        group_subject_id=cell_map[link.group_subject_id],
-                    )
-                )
         session.flush()
+
+    @staticmethod
+    def _copy_activity(
+        session: Session,
+        activity: TeachingActivity,
+        target_plan: TeachingPlan,
+        subject_map: dict[uuid.UUID, uuid.UUID],
+        cell_map: dict[uuid.UUID, uuid.UUID],
+    ) -> None:
+        """Re-create one secondary activity and its links under *target_plan*."""
+        copied_activity = TeachingActivity(
+            teaching_plan_id=target_plan.id,
+            subject_id=subject_map[activity.subject_id],
+            allocation_category=activity.allocation_category,
+            activity_type=activity.activity_type,
+            group_weekly_hours_per_group=activity.group_weekly_hours_per_group,
+            teacher_weekly_hours_per_position=(
+                activity.teacher_weekly_hours_per_position
+            ),
+            required_teacher_count=activity.required_teacher_count,
+            source=TeachingActivitySource.SECONDARY_MANUAL,
+            notes=activity.notes,
+        )
+        session.add(copied_activity)
+        for link in session.exec(
+            select(TeachingActivityGroup).where(
+                TeachingActivityGroup.teaching_activity_id == activity.id
+            )
+        ).all():
+            session.add(
+                TeachingActivityGroup(
+                    teaching_activity_id=copied_activity.id,
+                    group_subject_id=cell_map[link.group_subject_id],
+                )
+            )
 
 
 __all__ = ["AssignmentProcessController"]

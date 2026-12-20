@@ -50,6 +50,8 @@ from reparto_service.enums import (
 )
 from reparto_service.schemas.planning import (
     AssignmentValidationReport,
+    ParticipantBalance,
+    PlanBalance,
     PlanValidationMessage,
     PlanValidationReport,
 )
@@ -137,6 +139,16 @@ class PlanValidationService:
         out: list[PlanValidationMessage],
     ) -> None:
         balance = PlanningCalculationService.compute_plan_balance(session, plan)
+        PlanValidationService._check_group_balance(plan, balance, out)
+        if not balance.teacher.is_balanced:
+            out.append(PlanValidationService._teacher_imbalance_msg(plan, balance))
+
+    @staticmethod
+    def _check_group_balance(
+        plan: TeachingPlan,
+        balance: PlanBalance,
+        out: list[PlanValidationMessage],
+    ) -> None:
         allocation_hours = balance.group.allocated_group_weekly_hours
         if allocation_hours is None:
             out.append(
@@ -170,32 +182,30 @@ class PlanValidationService:
                     },
                 )
             )
-        if not balance.teacher.is_balanced:
-            out.append(
-                _plan_msg(
-                    plan,
-                    ValidationSeverity.BLOCKING,
-                    CODE_TEACHER_LOAD_IMBALANCED,
-                    (
-                        "Teacher load "
-                        f"({balance.teacher.total_teacher_load}) differs from the "
-                        f"participant target total "
-                        f"({balance.teacher.participant_target_total}); "
-                        f"difference {balance.teacher.teacher_load_difference}."
-                    ),
-                    {
-                        "teacher_hours": _hours_text(
-                            balance.teacher.total_teacher_load
-                        ),
-                        "target_hours": _hours_text(
-                            balance.teacher.participant_target_total
-                        ),
-                        "difference_hours": _signed_hours_text(
-                            balance.teacher.teacher_load_difference
-                        ),
-                    },
-                )
-            )
+
+    @staticmethod
+    def _teacher_imbalance_msg(
+        plan: TeachingPlan, balance: PlanBalance
+    ) -> PlanValidationMessage:
+        return _plan_msg(
+            plan,
+            ValidationSeverity.BLOCKING,
+            CODE_TEACHER_LOAD_IMBALANCED,
+            (
+                "Teacher load "
+                f"({balance.teacher.total_teacher_load}) differs from the "
+                f"participant target total "
+                f"({balance.teacher.participant_target_total}); "
+                f"difference {balance.teacher.teacher_load_difference}."
+            ),
+            {
+                "teacher_hours": _hours_text(balance.teacher.total_teacher_load),
+                "target_hours": _hours_text(balance.teacher.participant_target_total),
+                "difference_hours": _signed_hours_text(
+                    balance.teacher.teacher_load_difference
+                ),
+            },
+        )
 
     # ── Main materialization (plan §6.3) ─────────────────────────────────────
 
@@ -248,58 +258,79 @@ class PlanValidationService:
             session, [a.id for a in activities]
         )
         for activity in activities:
-            cells = links.get(activity.id, [])
-            subject = session.get(Subject, activity.subject_id)
-            activity_label = subject.name if subject is not None else "Unnamed activity"
-            allows_zero = subject is not None and subject.allows_zero_groups
-            allows_multiple = subject is not None and subject.allows_multiple_groups
+            PlanValidationService._check_activity(
+                session, activity, links.get(activity.id, []), out
+            )
 
-            if activity.sync_state == TeachingActivitySyncState.OUT_OF_SYNC:
-                out.append(
-                    _activity_msg(
-                        activity,
-                        CODE_ACTIVITY_OUT_OF_SYNC,
-                        (
-                            "Main activity differs from its source GroupSubject; "
-                            "run sync-preview and explicitly apply the change."
-                        ),
-                        {"activity_label": activity_label},
-                    )
-                )
+    @staticmethod
+    def _check_activity(
+        session: Session,
+        activity: TeachingActivity,
+        cells: list[GroupSubject],
+        out: list[PlanValidationMessage],
+    ) -> None:
+        subject = session.get(Subject, activity.subject_id)
+        activity_label = subject.name if subject is not None else "Unnamed activity"
 
-            if not cells and not allows_zero:
-                out.append(
-                    _activity_msg(
-                        activity,
-                        CODE_ACTIVITY_MISSING_GROUPS,
-                        "Activity links no group but its subject forbids zero groups.",
-                        {"activity_label": activity_label},
-                    )
+        if activity.sync_state == TeachingActivitySyncState.OUT_OF_SYNC:
+            out.append(
+                _activity_msg(
+                    activity,
+                    CODE_ACTIVITY_OUT_OF_SYNC,
+                    (
+                        "Main activity differs from its source GroupSubject; "
+                        "run sync-preview and explicitly apply the change."
+                    ),
+                    {"activity_label": activity_label},
                 )
-            if len(cells) > 1 and not allows_multiple:
-                out.append(
-                    _activity_msg(
-                        activity,
-                        CODE_ACTIVITY_MULTIPLE_GROUPS_NOT_ALLOWED,
-                        (
-                            f"Activity links {len(cells)} groups but its subject "
-                            "forbids multiple groups."
-                        ),
-                        {
-                            "activity_label": activity_label,
-                            "group_count": len(cells),
-                        },
-                    )
+            )
+        PlanValidationService._check_activity_groups(
+            activity, cells, subject, activity_label, out
+        )
+
+    @staticmethod
+    def _check_activity_groups(
+        activity: TeachingActivity,
+        cells: list[GroupSubject],
+        subject: Subject | None,
+        activity_label: str,
+        out: list[PlanValidationMessage],
+    ) -> None:
+        allows_zero = subject is not None and subject.allows_zero_groups
+        allows_multiple = subject is not None and subject.allows_multiple_groups
+        if not cells and not allows_zero:
+            out.append(
+                _activity_msg(
+                    activity,
+                    CODE_ACTIVITY_MISSING_GROUPS,
+                    "Activity links no group but its subject forbids zero groups.",
+                    {"activity_label": activity_label},
                 )
-            if any(cell.subject_id != activity.subject_id for cell in cells):
-                out.append(
-                    _activity_msg(
-                        activity,
-                        CODE_ACTIVITY_LINKED_SUBJECT_MISMATCH,
-                        "Activity links a group-subject cell of a different subject.",
-                        {"activity_label": activity_label},
-                    )
+            )
+        if len(cells) > 1 and not allows_multiple:
+            out.append(
+                _activity_msg(
+                    activity,
+                    CODE_ACTIVITY_MULTIPLE_GROUPS_NOT_ALLOWED,
+                    (
+                        f"Activity links {len(cells)} groups but its subject "
+                        "forbids multiple groups."
+                    ),
+                    {
+                        "activity_label": activity_label,
+                        "group_count": len(cells),
+                    },
                 )
+            )
+        if any(cell.subject_id != activity.subject_id for cell in cells):
+            out.append(
+                _activity_msg(
+                    activity,
+                    CODE_ACTIVITY_LINKED_SUBJECT_MISMATCH,
+                    "Activity links a group-subject cell of a different subject.",
+                    {"activity_label": activity_label},
+                )
+            )
 
     # ── Requirement generation / staleness (plan §6.3, §3.11) ────────────────
 
@@ -567,84 +598,17 @@ class AssignmentValidationService:
                 continue
             remaining = quantize_hours(participant.remaining_weekly_hours)
             if remaining < _ZERO:
-                over_target.append(
-                    _teacher_msg(
-                        teacher.id,
-                        ValidationSeverity.BLOCKING,
-                        CODE_PARTICIPANT_OVER_TARGET,
-                        (
-                            f"Participant {participant.display_name} is assigned "
-                            f"{participant.assigned_weekly_hours} hours, above the "
-                            f"target of {participant.target_weekly_hours}; increase "
-                            "authorized extra hours to allow the overload."
-                        ),
-                        {
-                            "teacher_label": participant.display_name,
-                            "assigned_hours": _hours_text(
-                                participant.assigned_weekly_hours
-                            ),
-                            "target_hours": _hours_text(
-                                participant.target_weekly_hours
-                            ),
-                            "difference_hours": _signed_hours_text(-remaining),
-                        },
-                    )
-                )
+                over_target.append(_over_target_msg(teacher.id, participant, remaining))
             elif remaining > _ZERO and teacher.participates_in_selection:
                 below_target.append(
-                    _teacher_msg(
-                        teacher.id,
-                        ValidationSeverity.BLOCKING,
-                        CODE_PARTICIPANT_BELOW_TARGET,
-                        (
-                            f"Participant {participant.display_name} is {remaining} "
-                            f"hours below the target of "
-                            f"{participant.target_weekly_hours}."
-                        ),
-                        {
-                            "teacher_label": participant.display_name,
-                            "assigned_hours": _hours_text(
-                                participant.assigned_weekly_hours
-                            ),
-                            "target_hours": _hours_text(
-                                participant.target_weekly_hours
-                            ),
-                            "difference_hours": _signed_hours_text(-remaining),
-                        },
-                    )
+                    _below_target_msg(teacher.id, participant, remaining)
                 )
             if participant.is_overloaded:
-                overloaded.append(
-                    _teacher_msg(
-                        teacher.id,
-                        ValidationSeverity.WARNING,
-                        CODE_PARTICIPANT_OVERLOADED,
-                        (
-                            f"Participant {participant.display_name} has authorized "
-                            f"extra hours ({participant.extra_weekly_hours})."
-                        ),
-                        {
-                            "teacher_label": participant.display_name,
-                            "extra_hours": _hours_text(participant.extra_weekly_hours),
-                        },
-                    )
-                )
+                overloaded.append(_overloaded_msg(teacher.id, participant))
 
         blocking: list[PlanValidationMessage] = []
         if summary.available_slots > 0:
-            blocking.append(
-                PlanValidationMessage(
-                    severity=ValidationSeverity.BLOCKING,
-                    code=CODE_REQUIREMENTS_UNASSIGNED,
-                    message=(
-                        f"{summary.available_slots} live requirement slot(s) have no "
-                        "active assignment; every slot must be assigned in full."
-                    ),
-                    params={"count": summary.available_slots},
-                    entity_type="assignment_process",
-                    entity_id=process.id,
-                )
-            )
+            blocking.append(_unassigned_msg(process.id, summary.available_slots))
         blocking.extend(sorted(over_target, key=lambda m: str(m.entity_id)))
         blocking.extend(sorted(below_target, key=lambda m: str(m.entity_id)))
         warnings = sorted(overloaded, key=lambda m: str(m.entity_id))
@@ -657,6 +621,89 @@ class AssignmentValidationService:
             warning_count=len(warnings),
             messages=messages,
         )
+
+
+def _target_params(
+    participant: ParticipantBalance, remaining: Decimal
+) -> dict[str, str | int]:
+    """Return the params of a participant's distance from their target."""
+    return {
+        "teacher_label": participant.display_name,
+        "assigned_hours": _hours_text(participant.assigned_weekly_hours),
+        "target_hours": _hours_text(participant.target_weekly_hours),
+        "difference_hours": _signed_hours_text(-remaining),
+    }
+
+
+def _over_target_msg(
+    teacher_id: uuid.UUID, participant: ParticipantBalance, remaining: Decimal
+) -> PlanValidationMessage:
+    """Build the blocking finding of a participant assigned above target."""
+    return _teacher_msg(
+        teacher_id,
+        ValidationSeverity.BLOCKING,
+        CODE_PARTICIPANT_OVER_TARGET,
+        (
+            f"Participant {participant.display_name} is assigned "
+            f"{participant.assigned_weekly_hours} hours, above the "
+            f"target of {participant.target_weekly_hours}; increase "
+            "authorized extra hours to allow the overload."
+        ),
+        _target_params(participant, remaining),
+    )
+
+
+def _below_target_msg(
+    teacher_id: uuid.UUID, participant: ParticipantBalance, remaining: Decimal
+) -> PlanValidationMessage:
+    """Build the blocking finding of a participant assigned below target."""
+    return _teacher_msg(
+        teacher_id,
+        ValidationSeverity.BLOCKING,
+        CODE_PARTICIPANT_BELOW_TARGET,
+        (
+            f"Participant {participant.display_name} is {remaining} "
+            f"hours below the target of "
+            f"{participant.target_weekly_hours}."
+        ),
+        _target_params(participant, remaining),
+    )
+
+
+def _overloaded_msg(
+    teacher_id: uuid.UUID, participant: ParticipantBalance
+) -> PlanValidationMessage:
+    """Build the warning of a participant with authorized extra hours."""
+    return _teacher_msg(
+        teacher_id,
+        ValidationSeverity.WARNING,
+        CODE_PARTICIPANT_OVERLOADED,
+        (
+            f"Participant {participant.display_name} has authorized "
+            f"extra hours ({participant.extra_weekly_hours})."
+        ),
+        {
+            "teacher_label": participant.display_name,
+            "extra_hours": _hours_text(participant.extra_weekly_hours),
+        },
+    )
+
+
+def _unassigned_msg(
+    process_id: uuid.UUID, available_slots: int
+) -> PlanValidationMessage:
+    """Build the blocking finding of live requirement slots left unassigned."""
+    return PlanValidationMessage(
+        severity=ValidationSeverity.BLOCKING,
+        code=CODE_REQUIREMENTS_UNASSIGNED,
+        message=(
+            f"{available_slots} live requirement slot(s) have no "
+            "active assignment; every slot must be assigned in full."
+        ),
+        params={"count": available_slots},
+        entity_type="assignment_process",
+        entity_id=process_id,
+    )
 
 
 def _plan_msg(

@@ -165,16 +165,8 @@ class HistoryController(DomainController):
         versions = HistoryController._version_summaries(session, process_id)
         if payload.export_type == ExportArtifactType.BACKUP:
             snapshot["versions"] = versions
-        document_identity = (
-            HistoryController._document_identity(session, process, snapshot)
-            if payload.format == ExportArtifactFormat.PDF
-            and payload.export_type != ExportArtifactType.BACKUP
-            else None
-        )
-        document_stale_reason = (
-            HistoryController._document_stale_reason(session, process_id)
-            if document_identity is not None
-            else None
+        document_identity, document_stale_reason = HistoryController._document_context(
+            session, process, snapshot, payload
         )
         locale = HistoryController._resolve_locale(payload)
         content = HistoryController._render_artifact(
@@ -186,8 +178,53 @@ class HistoryController(DomainController):
             locale,
             document_stale_reason,
         )
+        artifact = HistoryController._new_artifact(
+            process_id, payload, content, locale, current_user
+        )
+        if payload.export_type == ExportArtifactType.FINAL:
+            process.status = AssignmentProcessStatus.ARCHIVED
+            session.add(process)
+        session.add(artifact)
+        session.commit()
+        session.refresh(artifact)
+        return ExportArtifactPublic.model_validate(artifact)
+
+    @staticmethod
+    def _document_context(
+        session: Session,
+        process: AssignmentProcess,
+        snapshot: dict[str, Any],
+        payload: ExportArtifactCreate,
+    ) -> tuple[DocumentIdentityContext | None, ServiceStaleReason | None]:
+        """Return a PDF document's identity and stale reason, or (None, None).
+
+        Only a PDF that is not a backup carries a document identity, and only
+        a document with an identity can be stale.
+        """
+        document_identity = (
+            HistoryController._document_identity(session, process, snapshot)
+            if payload.format == ExportArtifactFormat.PDF
+            and payload.export_type != ExportArtifactType.BACKUP
+            else None
+        )
+        document_stale_reason = (
+            HistoryController._document_stale_reason(session, process.id)
+            if document_identity is not None
+            else None
+        )
+        return document_identity, document_stale_reason
+
+    @staticmethod
+    def _new_artifact(
+        process_id: uuid.UUID,
+        payload: ExportArtifactCreate,
+        content: str,
+        locale: ExportArtifactLocale,
+        current_user: UserModel,
+    ) -> ExportArtifact:
+        """Build the export artifact row for rendered *content*."""
         checksum = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        artifact = ExportArtifact(
+        return ExportArtifact(
             assignment_process_id=process_id,
             process_version_id=payload.process_version_id,
             export_type=payload.export_type,
@@ -201,13 +238,6 @@ class HistoryController(DomainController):
             content=content,
             locale=locale,
         )
-        if payload.export_type == ExportArtifactType.FINAL:
-            process.status = AssignmentProcessStatus.ARCHIVED
-            session.add(process)
-        session.add(artifact)
-        session.commit()
-        session.refresh(artifact)
-        return ExportArtifactPublic.model_validate(artifact)
 
     # ── Restore ──────────────────────────────────────────────────────────────
 
@@ -231,6 +261,38 @@ class HistoryController(DomainController):
         """
         target = DomainController.get_process_or_404(session, process_id)
         before = AssignmentProcess.model_validate(target.model_dump())
+        HistoryController._ensure_restorable_target(session, target)
+        snapshot = HistoryController._parse_backup(payload.content)
+        HistoryController._validate_consistency(snapshot)
+        restore_slots = payload.restore_assignments
+        source_process = HistoryController._process_section(snapshot)
+
+        HistoryController._restore_process_settings(target, source_process)
+        HistoryController._restore_domain(
+            session, target, snapshot, current_user, restore_slots
+        )
+
+        target.created_from_process_id = uuid.UUID(str(source_process["id"]))
+        target.created_by_user_id = uuid.UUID(str(current_user.id))
+        session.add(target)
+        HistoryController.record_audit_event(
+            session,
+            process_id=target.id,
+            current_user=current_user,
+            event_type="process.restored_from_backup",
+            entity_type="assignment_process",
+            entity_id=target.id,
+            before=before,
+            after=target,
+            reason=str(source_process["id"]),
+        )
+        session.commit()
+        session.refresh(target)
+        return AssignmentProcessPublic.model_validate(target)
+
+    @staticmethod
+    def _ensure_restorable_target(session: Session, target: AssignmentProcess) -> None:
+        """Refuse a restore into a process that is not an empty draft."""
         if target.status != AssignmentProcessStatus.DRAFT:
             raise DomainHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -239,12 +301,16 @@ class HistoryController(DomainController):
                 params={},
             )
         AssignmentProcessController._ensure_target_empty(session, target.id)
-        snapshot = HistoryController._parse_backup(payload.content)
-        HistoryController._validate_consistency(snapshot)
-        restore_slots = payload.restore_assignments
-        source_process = HistoryController._process_section(snapshot)
 
-        HistoryController._restore_process_settings(target, source_process)
+    @staticmethod
+    def _restore_domain(
+        session: Session,
+        target: AssignmentProcess,
+        snapshot: dict[str, Any],
+        current_user: UserModel,
+        restore_slots: bool,
+    ) -> None:
+        """Restore every snapshot section into *target*, in dependency order."""
         allocation_map = HistoryController._restore_allocation_revisions(
             session, target, snapshot, current_user
         )
@@ -271,24 +337,6 @@ class HistoryController(DomainController):
                 session, target, snapshot, requirement_map, teacher_map, activity_map
             )
 
-        target.created_from_process_id = uuid.UUID(str(source_process["id"]))
-        target.created_by_user_id = uuid.UUID(str(current_user.id))
-        session.add(target)
-        HistoryController.record_audit_event(
-            session,
-            process_id=target.id,
-            current_user=current_user,
-            event_type="process.restored_from_backup",
-            entity_type="assignment_process",
-            entity_id=target.id,
-            before=before,
-            after=target,
-            reason=str(source_process["id"]),
-        )
-        session.commit()
-        session.refresh(target)
-        return AssignmentProcessPublic.model_validate(target)
-
     # ── Snapshot capture (plan §10.4) ────────────────────────────────────────
 
     @staticmethod
@@ -304,19 +352,15 @@ class HistoryController(DomainController):
         process = DomainController.get_process_or_404(session, process_id)
         plan = HistoryController._plan(session, process_id)
         activities = HistoryController._activities(session, plan)
+        dump = HistoryController._dump_owned
         return {
             "process": process.model_dump(mode="json"),
-            "allocation_revisions": [
-                row.model_dump(mode="json")
-                for row in session.exec(
-                    select(DepartmentHourAllocationRevision)
-                    .where(
-                        DepartmentHourAllocationRevision.assignment_process_id
-                        == process_id
-                    )
-                    .order_by(col(DepartmentHourAllocationRevision.revision_number))
-                ).all()
-            ],
+            "allocation_revisions": dump(
+                session,
+                DepartmentHourAllocationRevision,
+                process_id,
+                col(DepartmentHourAllocationRevision.revision_number),
+            ),
             "teaching_plan": (
                 None
                 if plan is None
@@ -325,71 +369,61 @@ class HistoryController(DomainController):
                     exclude={"stale_reason_code", "stale_reason_params"},
                 )
             ),
-            "subjects": [
-                row.model_dump(mode="json")
-                for row in session.exec(
-                    select(Subject)
-                    .where(Subject.assignment_process_id == process_id)
-                    .order_by(col(Subject.id))
-                ).all()
-            ],
-            "teaching_groups": [
-                row.model_dump(mode="json")
-                for row in session.exec(
-                    select(TeachingGroup)
-                    .where(TeachingGroup.assignment_process_id == process_id)
-                    .order_by(col(TeachingGroup.id))
-                ).all()
-            ],
-            "group_subjects": [
-                row.model_dump(mode="json")
-                for row in session.exec(
-                    select(GroupSubject)
-                    .where(GroupSubject.assignment_process_id == process_id)
-                    .order_by(col(GroupSubject.id))
-                ).all()
-            ],
-            "teachers": [
-                row.model_dump(mode="json")
-                for row in session.exec(
-                    select(ProcessTeacher)
-                    .where(ProcessTeacher.assignment_process_id == process_id)
-                    .order_by(col(ProcessTeacher.id))
-                ).all()
-            ],
+            "subjects": dump(session, Subject, process_id, col(Subject.id)),
+            "teaching_groups": dump(
+                session, TeachingGroup, process_id, col(TeachingGroup.id)
+            ),
+            "group_subjects": dump(
+                session, GroupSubject, process_id, col(GroupSubject.id)
+            ),
+            "teachers": dump(
+                session, ProcessTeacher, process_id, col(ProcessTeacher.id)
+            ),
             "teaching_activities": [
                 activity.model_dump(mode="json") for activity in activities
             ],
-            "teaching_activity_groups": [
-                link.model_dump(mode="json")
-                for activity in activities
-                for link in session.exec(
-                    select(TeachingActivityGroup)
-                    .where(TeachingActivityGroup.teaching_activity_id == activity.id)
-                    .order_by(col(TeachingActivityGroup.group_subject_id))
-                ).all()
-            ],
-            "requirements": [
-                row.model_dump(mode="json")
-                for row in session.exec(
-                    select(HourRequirement)
-                    .where(HourRequirement.assignment_process_id == process_id)
-                    .order_by(
-                        col(HourRequirement.teaching_activity_id),
-                        col(HourRequirement.position_index),
-                        col(HourRequirement.id),
-                    )
-                ).all()
-            ],
-            "assignments": [
-                row.model_dump(mode="json")
-                for row in session.exec(
-                    select(Assignment)
-                    .where(Assignment.assignment_process_id == process_id)
-                    .order_by(col(Assignment.id))
-                ).all()
-            ],
+            "teaching_activity_groups": HistoryController._dump_activity_links(
+                session, activities
+            ),
+            "requirements": dump(
+                session,
+                HourRequirement,
+                process_id,
+                col(HourRequirement.teaching_activity_id),
+                col(HourRequirement.position_index),
+                col(HourRequirement.id),
+            ),
+            "assignments": dump(session, Assignment, process_id, col(Assignment.id)),
         }
+
+    @staticmethod
+    def _dump_owned(
+        session: Session, model: Any, process_id: uuid.UUID, *order_by: Any
+    ) -> list[dict[str, Any]]:
+        """Dump the process's rows of *model* as JSON, in *order_by* order."""
+        return [
+            row.model_dump(mode="json")
+            for row in session.exec(
+                select(model)
+                .where(model.assignment_process_id == process_id)
+                .order_by(*order_by)
+            ).all()
+        ]
+
+    @staticmethod
+    def _dump_activity_links(
+        session: Session, activities: list[TeachingActivity]
+    ) -> list[dict[str, Any]]:
+        """Dump every activity's group links as JSON, activity by activity."""
+        return [
+            link.model_dump(mode="json")
+            for activity in activities
+            for link in session.exec(
+                select(TeachingActivityGroup)
+                .where(TeachingActivityGroup.teaching_activity_id == activity.id)
+                .order_by(col(TeachingActivityGroup.group_subject_id))
+            ).all()
+        ]
 
     @staticmethod
     def _plan(session: Session, process_id: uuid.UUID) -> Optional[TeachingPlan]:
@@ -481,52 +515,17 @@ class HistoryController(DomainController):
         plan_section = snapshot.get("teaching_plan")
         requirements = HistoryController._list_section(snapshot, "requirements")
         assignments = HistoryController._list_section(snapshot, "assignments")
-
-        if (requirements or assignments) and not isinstance(plan_section, dict):
-            raise DomainHTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="history.backup_carries_requirements_or_assignments_but_no_teaching",
-                message="Backup carries requirements or assignments but no teaching plan.",
-                params={},
-            )
-        current_generation = (
-            int(plan_section["current_generation_number"])
-            if isinstance(plan_section, dict)
-            else 0
+        current_generation = HistoryController._backup_generation(
+            plan_section, bool(requirements or assignments)
         )
 
         requirement_activity: dict[str, str] = {}
         for row in requirements:
             requirement_id = str(row["id"])
             requirement_activity[requirement_id] = str(row["teaching_activity_id"])
-            created = int(row["created_generation"])
-            validated = int(row["last_validated_generation"])
-            retired = row.get("retired_generation")
-            if created > current_generation or validated > current_generation:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.requirement_references_generation_beyond_plan_s_current_generation",
-                    message=f"Requirement {requirement_id} references a generation beyond the plan's current generation.",
-                    params={"requirement_id": requirement_id},
-                )
-            if retired is not None and (
-                int(retired) > current_generation or int(retired) < created
-            ):
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.requirement_has_inconsistent_retirement_generation",
-                    message=f"Requirement {requirement_id} has an inconsistent retirement generation.",
-                    params={"requirement_id": requirement_id},
-                )
+            HistoryController._validate_requirement_generations(row, current_generation)
         for row in requirements:
-            superseded = row.get("superseded_by_requirement_id")
-            if superseded is not None and str(superseded) not in requirement_activity:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.requirement_is_superseded_by_slot_missing_from_backup",
-                    message=f"Requirement {row['id']} is superseded by a slot missing from the backup.",
-                    params={"row_id": row["id"]},
-                )
+            HistoryController._validate_supersession(row, requirement_activity)
 
         teacher_ids = {
             str(row["id"])
@@ -535,48 +534,139 @@ class HistoryController(DomainController):
         active_slots: set[str] = set()
         active_activity_teacher: set[tuple[str, str]] = set()
         for row in assignments:
+            HistoryController._validate_assignment_refs(
+                row, requirement_activity, teacher_ids
+            )
             requirement_id = str(row["hour_requirement_id"])
-            if requirement_id not in requirement_activity:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.assignment_references_requirement_missing_from_backup",
-                    message=f"Assignment {row['id']} references a requirement missing from the backup.",
-                    params={"row_id": row["id"]},
-                )
             activity_id = str(row["teaching_activity_id"])
-            if activity_id != requirement_activity[requirement_id]:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.assignment_activity_does_not_match_its_requirement_slot",
-                    message=f"Assignment {row['id']} activity does not match its requirement slot.",
-                    params={"row_id": row["id"]},
-                )
             teacher_id = str(row["process_teacher_id"])
-            if teacher_id not in teacher_ids:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.assignment_references_teacher_missing_from_backup",
-                    message=f"Assignment {row['id']} references a teacher missing from the backup.",
-                    params={"row_id": row["id"]},
-                )
             if str(row.get("status", _ACTIVE)) != _ACTIVE:
                 continue
-            if requirement_id in active_slots:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.requirement_has_more_than_one_active_assignment",
-                    message=f"Requirement {requirement_id} has more than one active assignment.",
-                    params={"requirement_id": requirement_id},
-                )
+            HistoryController._validate_active_unique(
+                requirement_id,
+                activity_id,
+                teacher_id,
+                active_slots,
+                active_activity_teacher,
+            )
             active_slots.add(requirement_id)
-            if (activity_id, teacher_id) in active_activity_teacher:
-                raise DomainHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="history.teacher_is_actively_assigned_twice_on_one_activity",
-                    message=f"Teacher {teacher_id} is actively assigned twice on one activity.",
-                    params={"teacher_id": teacher_id},
-                )
             active_activity_teacher.add((activity_id, teacher_id))
+
+    @staticmethod
+    def _backup_generation(plan_section: Any, has_slots: bool) -> int:
+        """Return the backup plan's current generation (0 without a plan).
+
+        A backup that carries requirements or assignments must carry a plan.
+        """
+        if has_slots and not isinstance(plan_section, dict):
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.backup_carries_requirements_or_assignments_but_no_teaching",
+                message="Backup carries requirements or assignments but no teaching plan.",
+                params={},
+            )
+        return (
+            int(plan_section["current_generation_number"])
+            if isinstance(plan_section, dict)
+            else 0
+        )
+
+    @staticmethod
+    def _validate_requirement_generations(
+        row: dict[str, Any], current_generation: int
+    ) -> None:
+        """Refuse a slot whose generations run past the plan or out of order."""
+        requirement_id = str(row["id"])
+        created = int(row["created_generation"])
+        validated = int(row["last_validated_generation"])
+        retired = row.get("retired_generation")
+        if created > current_generation or validated > current_generation:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.requirement_references_generation_beyond_plan_s_current_generation",
+                message=f"Requirement {requirement_id} references a generation beyond the plan's current generation.",
+                params={"requirement_id": requirement_id},
+            )
+        if retired is not None and (
+            int(retired) > current_generation or int(retired) < created
+        ):
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.requirement_has_inconsistent_retirement_generation",
+                message=f"Requirement {requirement_id} has an inconsistent retirement generation.",
+                params={"requirement_id": requirement_id},
+            )
+
+    @staticmethod
+    def _validate_supersession(
+        row: dict[str, Any], requirement_activity: dict[str, str]
+    ) -> None:
+        """Refuse a slot superseded by a slot the backup does not carry."""
+        superseded = row.get("superseded_by_requirement_id")
+        if superseded is not None and str(superseded) not in requirement_activity:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.requirement_is_superseded_by_slot_missing_from_backup",
+                message=f"Requirement {row['id']} is superseded by a slot missing from the backup.",
+                params={"row_id": row["id"]},
+            )
+
+    @staticmethod
+    def _validate_assignment_refs(
+        row: dict[str, Any],
+        requirement_activity: dict[str, str],
+        teacher_ids: set[str],
+    ) -> None:
+        """Refuse an assignment whose slot, activity or teacher does not match."""
+        requirement_id = str(row["hour_requirement_id"])
+        if requirement_id not in requirement_activity:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.assignment_references_requirement_missing_from_backup",
+                message=f"Assignment {row['id']} references a requirement missing from the backup.",
+                params={"row_id": row["id"]},
+            )
+        activity_id = str(row["teaching_activity_id"])
+        if activity_id != requirement_activity[requirement_id]:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.assignment_activity_does_not_match_its_requirement_slot",
+                message=f"Assignment {row['id']} activity does not match its requirement slot.",
+                params={"row_id": row["id"]},
+            )
+        teacher_id = str(row["process_teacher_id"])
+        if teacher_id not in teacher_ids:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.assignment_references_teacher_missing_from_backup",
+                message=f"Assignment {row['id']} references a teacher missing from the backup.",
+                params={"row_id": row["id"]},
+            )
+
+    @staticmethod
+    def _validate_active_unique(
+        requirement_id: str,
+        activity_id: str,
+        teacher_id: str,
+        active_slots: set[str],
+        active_activity_teacher: set[tuple[str, str]],
+    ) -> None:
+        """Refuse a second active assignment on a slot or teacher-activity pair."""
+        if requirement_id in active_slots:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.requirement_has_more_than_one_active_assignment",
+                message=f"Requirement {requirement_id} has more than one active assignment.",
+                params={"requirement_id": requirement_id},
+            )
+        active_slots.add(requirement_id)
+        if (activity_id, teacher_id) in active_activity_teacher:
+            raise DomainHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="history.teacher_is_actively_assigned_twice_on_one_activity",
+                message=f"Teacher {teacher_id} is actively assigned twice on one activity.",
+                params={"teacher_id": teacher_id},
+            )
 
     @staticmethod
     def _process_section(snapshot: dict[str, Any]) -> dict[str, Any]:

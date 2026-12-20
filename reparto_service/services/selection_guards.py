@@ -246,23 +246,29 @@ def _apply_proposal(
     return FeasibilityState(participants, slots)
 
 
-def _prospective_findings(state: FeasibilityState) -> list[FastGuardFinding]:
-    findings = []
-    if sum(item.remaining_target_units for item in state.participants) != sum(
-        item.hours_units for item in state.slots
-    ):
-        findings.append(FastGuardFinding(FastGuardCode.RESIDUAL_TOTALS_MISMATCH))
+def _largest_slot_finding(state: FeasibilityState) -> FastGuardFinding | None:
+    """Name the largest slot when no participant's remaining target can hold it."""
     if state.slots and (
         not state.participants
         or max(item.hours_units for item in state.slots)
         > max(item.remaining_target_units for item in state.participants)
     ):
         largest = max(state.slots, key=lambda item: (item.hours_units, item.slot_id))
-        findings.append(
-            FastGuardFinding(
-                FastGuardCode.SLOT_EXCEEDS_EVERY_TARGET, (largest.slot_id,)
-            )
+        return FastGuardFinding(
+            FastGuardCode.SLOT_EXCEEDS_EVERY_TARGET, (largest.slot_id,)
         )
+    return None
+
+
+def _prospective_findings(state: FeasibilityState) -> list[FastGuardFinding]:
+    findings = []
+    if sum(item.remaining_target_units for item in state.participants) != sum(
+        item.hours_units for item in state.slots
+    ):
+        findings.append(FastGuardFinding(FastGuardCode.RESIDUAL_TOTALS_MISMATCH))
+    largest_slot = _largest_slot_finding(state)
+    if largest_slot is not None:
+        findings.append(largest_slot)
     for activity_id, slots in _slots_by_activity(state.slots).items():
         if not _activity_has_matching(slots, state.participants):
             findings.append(

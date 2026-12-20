@@ -94,16 +94,9 @@ class DepartmentHourAllocationRevisionController(DomainController):
         process = DomainController.get_process_or_404(session, process_id)
         DomainController.ensure_process_mutable(process)
 
-        current = DepartmentHourAllocationRevisionController._current_revision(
+        next_number = DepartmentHourAllocationRevisionController._supersede_current(
             session, process_id
         )
-        if current is not None:
-            current.superseded_at = datetime.now(tz=timezone.utc)
-            session.add(current)
-            next_number = current.revision_number + 1
-        else:
-            next_number = 1
-
         revision = DepartmentHourAllocationRevision(
             assignment_process_id=process_id,
             revision_number=next_number,
@@ -127,6 +120,22 @@ class DepartmentHourAllocationRevisionController(DomainController):
             reason=revision_in.reason,
         )
         invalidated = FeasibilityWitnessService.invalidate(session, process_id)
+        DepartmentHourAllocationRevisionController._commit_revision(session)
+        session.refresh(revision)
+        DepartmentHourAllocationRevisionController._publish_revision(
+            session, process_id, revision
+        )
+        if invalidated:
+            DepartmentHourAllocationRevisionController.publish_feasibility_invalidated(
+                session, process_id
+            )
+        return DepartmentHourAllocationRevisionPublic.model_validate(revision)
+
+    # ── Internal helpers ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _commit_revision(session: Session) -> None:
+        """Commit the new revision; a lost race answers 409 to retry."""
         try:
             session.commit()
         except Exception as exc:  # pragma: no cover - DB race guard
@@ -137,7 +146,26 @@ class DepartmentHourAllocationRevisionController(DomainController):
                 message="Could not create allocation revision; please retry.",
                 params={},
             ) from exc
-        session.refresh(revision)
+
+    @staticmethod
+    def _supersede_current(session: Session, process_id: uuid.UUID) -> int:
+        """Supersede the current revision, if any; return the next number."""
+        current = DepartmentHourAllocationRevisionController._current_revision(
+            session, process_id
+        )
+        if current is None:
+            return 1
+        current.superseded_at = datetime.now(tz=timezone.utc)
+        session.add(current)
+        return current.revision_number + 1
+
+    @staticmethod
+    def _publish_revision(
+        session: Session,
+        process_id: uuid.UUID,
+        revision: DepartmentHourAllocationRevision,
+    ) -> None:
+        """Publish a committed allocation revision on the process stream."""
         DepartmentHourAllocationRevisionController.publish_event(
             session,
             process_id=process_id,
@@ -152,13 +180,6 @@ class DepartmentHourAllocationRevisionController(DomainController):
                 "reason": revision.reason,
             },
         )
-        if invalidated:
-            DepartmentHourAllocationRevisionController.publish_feasibility_invalidated(
-                session, process_id
-            )
-        return DepartmentHourAllocationRevisionPublic.model_validate(revision)
-
-    # ── Internal helpers ─────────────────────────────────────────────────────
 
     @staticmethod
     def _current_revision(
