@@ -433,36 +433,50 @@ class FeasibilityWitnessService:
                     started_at=started_at,
                 )
                 return cached
-            result = evaluate_assignment_feasibility(snapshot.state)
-            checked_at = datetime.now(tz=timezone.utc)
-            FeasibilityWitnessService._persist_result(
-                session, plan, snapshot, result, checked_at, generation=generation
+            return FeasibilityWitnessService._solve_and_persist(
+                session, plan, snapshot, generation=generation, started_at=started_at
             )
-            session.commit()
-            session.refresh(plan)
-            FeasibilityWitnessService._log_evaluation(
-                snapshot,
-                status_value=result.status.value,
-                cache_reused=False,
-                states_explored=result.states_explored,
-                memoization_hits=result.memoization_hits,
-                budget_outcome=(
-                    result.diagnostics[0].code.value
-                    if result.status == FeasibilityStatus.UNKNOWN and result.diagnostics
-                    else "completed"
-                ),
-                started_at=started_at,
-            )
-            evaluation = FeasibilityWitnessService._evaluation_public(
-                plan,
-                result=result,
-                cache_reused=False,
-                witness_available=result.witness is not None,
-            )
-            FeasibilityWitnessService._publish_evaluation(
-                session, plan, result, evaluation, started_at=started_at
-            )
-            return evaluation
+
+    @staticmethod
+    def _solve_and_persist(
+        session: Session,
+        plan: TeachingPlan,
+        snapshot: FeasibilitySnapshot,
+        *,
+        generation: int,
+        started_at: float,
+    ) -> FeasibilityEvaluationPublic:
+        """Run the solver on a cache miss, persist and publish its result."""
+        result = evaluate_assignment_feasibility(snapshot.state)
+        checked_at = datetime.now(tz=timezone.utc)
+        FeasibilityWitnessService._persist_result(
+            session, plan, snapshot, result, checked_at, generation=generation
+        )
+        session.commit()
+        session.refresh(plan)
+        FeasibilityWitnessService._log_evaluation(
+            snapshot,
+            status_value=result.status.value,
+            cache_reused=False,
+            states_explored=result.states_explored,
+            memoization_hits=result.memoization_hits,
+            budget_outcome=(
+                result.diagnostics[0].code.value
+                if result.status == FeasibilityStatus.UNKNOWN and result.diagnostics
+                else "completed"
+            ),
+            started_at=started_at,
+        )
+        evaluation = FeasibilityWitnessService._evaluation_public(
+            plan,
+            result=result,
+            cache_reused=False,
+            witness_available=result.witness is not None,
+        )
+        FeasibilityWitnessService._publish_evaluation(
+            session, plan, result, evaluation, started_at=started_at
+        )
+        return evaluation
 
     @staticmethod
     def _publish_evaluation(

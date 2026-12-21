@@ -3,36 +3,3 @@
 # (2026-12-19). The CI `lint` job's lizard step skips them; every other
 # function must stay within the limits. Delete a line once its function is
 # refactored under the limits. Never add one: split the function instead.
-
-./reparto_service/controllers/assignment_processes.py:_copy_activity_templates
-./reparto_service/controllers/assignment_processes.py:_copy_structure
-./reparto_service/controllers/assignment_processes.py:_ensure_target_empty
-./reparto_service/controllers/assignment_processes.py:copy_from_process
-./reparto_service/controllers/assignments.py:_occupy_slot
-./reparto_service/controllers/assignments.py:_requeue_completed_turns
-./reparto_service/controllers/assignments.py:reassign_assignment
-./reparto_service/controllers/department_hour_allocation_revisions.py:create_revision
-./reparto_service/controllers/group_subjects.py:bulk_apply
-./reparto_service/controllers/group_subjects.py:retire_group_subject
-./reparto_service/controllers/group_subjects.py:sync_apply
-./reparto_service/controllers/history.py:_snapshot
-./reparto_service/controllers/history.py:_validate_consistency
-./reparto_service/controllers/history.py:create_artifact
-./reparto_service/controllers/history.py:restore_backup_to_draft
-./reparto_service/controllers/hour_requirements.py:_plan_generation
-./reparto_service/controllers/hour_requirements.py:generate
-./reparto_service/controllers/hour_requirements.py:reconcile
-./reparto_service/controllers/planning_exchange.py:import_planning
-./reparto_service/controllers/process_teachers.py:update_extra_hours
-./reparto_service/controllers/teaching_activities.py:_validate_links
-./reparto_service/controllers/teaching_activities.py:create_teaching_activity
-./reparto_service/controllers/teaching_activities.py:materialize_main
-./reparto_service/controllers/teaching_activities.py:retire_teaching_activity
-./reparto_service/core/i18n.py:negotiate_locale
-./reparto_service/services/calculations.py:compute_assignment_summary
-./reparto_service/services/feasibility_witnesses.py:_evaluate_snapshot
-./reparto_service/services/selection_guards.py:_prospective_findings
-./reparto_service/services/snapshots.py:compare_snapshots
-./reparto_service/services/validations.py:_check_activity_links
-./reparto_service/services/validations.py:_check_balances
-./reparto_service/services/validations.py:compute_assignment_validations
